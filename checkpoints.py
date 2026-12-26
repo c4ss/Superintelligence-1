@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import torch
+from device_utils import to_cpu_tree
 
 FORMAT = "reasoning-lm-checkpoint-v1"
 TOKENIZER_NAME = "microsoft/Phi-3-mini-4k-instruct"
@@ -139,7 +140,7 @@ def save_payload(path: str, payload: dict) -> None:
     if parent:
         os.makedirs(parent, exist_ok=True)
     tmp_path = f"{path}.tmp"
-    torch.save(payload, tmp_path)
+    torch.save(to_cpu_tree(payload), tmp_path)
     os.replace(tmp_path, path)
     _sync_to_drive(path)
 

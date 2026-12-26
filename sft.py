@@ -12,6 +12,7 @@ from datasets import load_dataset
 from checkpoints import apply_arch_from_checkpoint, build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
 from data import Source, _as_text, stream_source
+from device_utils import amp_context, is_ampere_or_newer, make_grad_scaler, move_optimizer_state
 from model import Model, _HAS_FLEX_ATTENTION, build_flex_masks
 from train import _dist_info, _lr_multiplier, _strip_compile_prefix, build_adamw, load_model_checkpoint
 
@@ -655,7 +656,6 @@ def evaluate_sft(model: Model, cfg: Config, tok, device: torch.device) -> tuple[
         return float("nan"), float("nan")
     was_training = model.training
     model.eval()
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     max_batches = max(1, getattr(cfg, "sft_eval_steps", 8))
     total_loss = 0.0
     total_correct = 0
@@ -680,7 +680,7 @@ def evaluate_sft(model: Model, cfg: Config, tok, device: torch.device) -> tuple[
             buf_ids, buf_labels = [], []
             xb = xb.to(device, non_blocking=True)
             yb = yb.to(device, non_blocking=True)
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            with amp_context(device):
                 logits = model(xb)
                 shift_logits = logits[:, :-1, :].contiguous()
                 shift_labels = yb[:, 1:].contiguous()
@@ -735,12 +735,13 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
     sft_cfg = Config(**{k: (False if k == "use_mtp" else v) for k, v in vars(cfg).items()})
     ckpt = None
     if checkpoint and os.path.exists(checkpoint):
-        ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
+        ckpt = torch.load(checkpoint, map_location="cpu", weights_only=False)
         raw_state = ckpt["model"] if (isinstance(ckpt, dict) and "model" in ckpt) else ckpt
         clean_state = _strip_compile_prefix(raw_state) if isinstance(raw_state, dict) else None
         apply_arch_from_checkpoint(sft_cfg, ckpt, clean_state)
     raw_model = Model(sft_cfg).to(device)
     optimizer = build_adamw(raw_model, lr=cfg.sft_lr, weight_decay=0.0)
+    scaler = make_grad_scaler(device)
     start_step, tokens_seen = 0, 0
     if ckpt is not None:
         if isinstance(ckpt, dict) and "model" in ckpt:
@@ -750,11 +751,12 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                 raw_model.lm_head.weight = raw_model.tok_emb.weight
             if ckpt.get("stage") == "sft" and "optimizer" in ckpt:
                 optimizer.load_state_dict(ckpt["optimizer"])
+                move_optimizer_state(optimizer, device)
                 start_step = int(ckpt.get("step", 0))
                 tokens_seen = int(ckpt.get("tokens_seen", 0))
                 if "rng_torch" in ckpt:
                     torch.set_rng_state(ckpt["rng_torch"].cpu())
-                if ckpt.get("rng_cuda") is not None and torch.cuda.is_available():
+                if ckpt.get("rng_cuda") is not None and device.type == "cuda" and torch.cuda.is_available():
                     cuda_states = [s.cpu() for s in ckpt["rng_cuda"]]
                     if len(cuda_states) == torch.cuda.device_count():
                         torch.cuda.set_rng_state_all(cuda_states)
@@ -770,7 +772,6 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
     grad_accum = max(1, cfg.grad_accum_steps // world) if is_ddp else cfg.grad_accum_steps
     warmup_steps = min(cfg.sft_warmup_steps, total_steps)
     min_ratio = cfg.sft_min_lr / cfg.sft_lr if cfg.sft_lr > 0 else 1.0
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     eval_interval = getattr(cfg, "sft_eval_interval", 50)
     save_interval = getattr(cfg, "sft_save_interval", 0)
     latest_path, best_path, _ = stage_paths(cfg, "sft")
@@ -798,7 +799,7 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
     if is_ddp:
         ddp_kwargs = {"device_ids": [local_rank]} if device.type == "cuda" else {}
         train_model = DDP(train_model, **ddp_kwargs)
-    use_flex = use_compile and _HAS_FLEX_ATTENTION
+    use_flex = use_compile and _HAS_FLEX_ATTENTION and is_ampere_or_newer(device)
     flex_cache: dict[int, tuple | None] = {}
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -812,7 +813,7 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
         if chunk_size >= xb_in.shape[0]:
             sync_ctx = m.no_sync() if (is_ddp and not sync_final) else contextlib.nullcontext()
             with sync_ctx:
-                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                with amp_context(device):
                     logits = m(xb_in, block_masks=b_masks) if b_masks is not None else m(xb_in)
                     shift_logits = logits[:, :-1, :]
                     shift_labels = yb_in[:, 1:]
@@ -822,7 +823,7 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                         ignore_index=-100,
                     )
                     loss = raw_loss / accum_steps
-                loss.backward()
+                scaler.scale(loss).backward()
             with torch.no_grad():
                 mask = shift_labels != -100
                 loss_val = raw_loss.item()
@@ -841,7 +842,7 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
             is_last_chunk = (c0 + chunk_size) >= xb_in.shape[0]
             sync_ctx = m.no_sync() if (is_ddp and not (sync_final and is_last_chunk)) else contextlib.nullcontext()
             with sync_ctx:
-                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                with amp_context(device):
                     logits = m(cx)
                     shift_logits = logits[:, :-1, :]
                     shift_labels = cy[:, 1:]
@@ -852,7 +853,7 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                         reduction="sum",
                     )
                     loss = chunk_sum / (total_valid * accum_steps)
-                loss.backward()
+                scaler.scale(loss).backward()
             with torch.no_grad():
                 mask = shift_labels != -100
                 sum_loss += chunk_sum.item()
@@ -921,8 +922,11 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
             for p in raw_model.parameters():
                 if p.grad is not None:
                     p.grad.mul_(scale)
+        if scaler.is_enabled():
+            scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip)
-        optimizer.step()
+        scaler.step(optimizer)
+        scaler.update()
         if is_ddp:
             stats = torch.tensor([step_loss, float(step_correct), float(step_tokens), float(micro_done)], device=device, dtype=torch.float64)
             dist.all_reduce(stats, op=dist.ReduceOp.SUM)

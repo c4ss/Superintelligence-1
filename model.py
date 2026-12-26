@@ -34,6 +34,8 @@ except Exception:
 def build_flex_masks(input_ids: torch.Tensor, cfg: Config, eos_token_id: int | None = None):
     if not _HAS_FLEX_ATTENTION or not input_ids.is_cuda:
         return None
+    if torch.cuda.get_device_capability(input_ids.device)[0] < 8:
+        return None
     B, T = input_ids.shape
     if T <= 1:
         return None

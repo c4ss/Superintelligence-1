@@ -12,6 +12,7 @@ from datasets import load_dataset
 
 from checkpoints import apply_arch_from_checkpoint, build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
+from device_utils import amp_context, amp_dtype as resolve_amp_dtype, make_grad_scaler, move_optimizer_state
 from export import _strip_compile_prefix
 from model import Model
 from sft import (
@@ -424,8 +425,7 @@ def train_polish(
 ) -> Model:
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    amp_dtype = torch.bfloat16 if use_bf16 else torch.float32
+    amp_dt, _ = resolve_amp_dtype(device)
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else 32000
 
     steps = max(1, int(getattr(cfg, "polish_steps", 600)))
@@ -447,7 +447,7 @@ def train_polish(
 
     start_step = 0
     best_metric = status.get("best_metric") if isinstance(status.get("best_metric"), (int, float)) else None
-    payload = torch.load(load_path, map_location=device, weights_only=False) if load_path and os.path.exists(load_path) else None
+    payload = torch.load(load_path, map_location="cpu", weights_only=False) if load_path and os.path.exists(load_path) else None
     if payload is not None:
         state = payload["model"] if isinstance(payload, dict) and "model" in payload else payload
         clean_state = _strip_compile_prefix(state)
@@ -458,14 +458,16 @@ def train_polish(
         model_cfg = copy.deepcopy(cfg)
         model = Model(model_cfg).to(device)
 
-    ref_model = copy.deepcopy(model).to(device=device, dtype=amp_dtype)
+    ref_model = copy.deepcopy(model).to(device=device, dtype=amp_dt)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.0)
+    scaler = make_grad_scaler(device)
 
     if isinstance(payload, dict) and payload.get("stage") == "polish" and load_path == latest_path:
         if "ref_model" in payload:
             ref_model.load_state_dict(_strip_compile_prefix(payload["ref_model"]), strict=True)
         if "optimizer" in payload:
             optimizer.load_state_dict(payload["optimizer"])
+            move_optimizer_state(optimizer, device)
         start_step = int(payload.get("step", 0))
         print(f"[polish] resumed {latest_path} at step {start_step}", flush=True)
 
@@ -555,7 +557,7 @@ def train_polish(
             labels = labels.to(device)
             is_replay = is_replay.to(device)
 
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_bf16):
+            with amp_context(device):
                 logits = model(ids[:, :-1])
                 targets = labels[:, 1:]
                 ce_loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1), ignore_index=-100)
@@ -572,12 +574,15 @@ def train_polish(
 
                 loss = (ce_loss + kl_coef * kl_loss) / grad_accum_steps
 
-            loss.backward()
+            scaler.scale(loss).backward()
             ce_sum += float(ce_loss.item()) / grad_accum_steps
             kl_sum += float(kl_loss.item()) / grad_accum_steps
 
+        if scaler.is_enabled():
+            scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-        optimizer.step()
+        scaler.step(optimizer)
+        scaler.update()
 
         metrics = {"ce_loss": ce_sum, "kl_loss": kl_sum}
         if step == 1 or step % 25 == 0 or step == steps:

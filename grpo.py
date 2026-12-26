@@ -9,6 +9,7 @@ from datasets import load_dataset
 from checkpoints import apply_arch_from_checkpoint, build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
 from data import Source, stream_source
+from device_utils import amp_context, make_grad_scaler, move_optimizer_state
 from model import Model
 from sft import effort_system_prompt
 from train import _dist_info, _lr_multiplier, _strip_compile_prefix, build_adamw, evaluate as evaluate_lm, load_model_checkpoint
@@ -254,7 +255,6 @@ def _sample_group(model: Model, tok, prompt_ids: list[int], group_size: int, max
     if not prompt_ids:
         return [[] for _ in range(G)]
     max_new = max(1, min(max_new_tokens, model.cfg.max_seq_len - len(prompt_ids)))
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     end_id = tok.convert_tokens_to_ids("<|end|>") if hasattr(tok, "convert_tokens_to_ids") else None
     unk_id = getattr(tok, "unk_token_id", None)
     stop_ids = {
@@ -268,7 +268,7 @@ def _sample_group(model: Model, tok, prompt_ids: list[int], group_size: int, max
     past_kv = None
     for _ in range(max_new):
         step_in = x if past_kv is None else x[:, -1:]
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        with amp_context(device):
             logits, past_kv = model(step_in, past_key_values=past_kv, use_cache=True)
         next_logits = logits[:, -1, :].float()
         if temperature <= 0.0:
@@ -312,7 +312,6 @@ def _sample_multi_prompts(
     P = len(valid_prompts)
     L_max = max(len(p) for p in valid_prompts)
     max_new = max(1, min(max_new_tokens, model.cfg.max_seq_len - L_max))
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     end_id = tok.convert_tokens_to_ids("<|end|>") if hasattr(tok, "convert_tokens_to_ids") else None
     unk_id = getattr(tok, "unk_token_id", None)
     stop_ids = {
@@ -324,7 +323,7 @@ def _sample_multi_prompts(
     prefill_kvs = []
     for p in valid_prompts:
         xp = torch.tensor([p], dtype=torch.long, device=device)
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        with amp_context(device):
             logits_p, kv_p = model(xp, use_cache=True)
         first_logits_list.append(logits_p[:, -1, :].float())
         prefill_kvs.append(kv_p)
@@ -377,7 +376,7 @@ def _sample_multi_prompts(
             break
         kv_valid = torch.cat((kv_valid, ones_col), dim=1)
         step_pos = pos_ids.clamp(max=max_pos_idx)
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        with amp_context(device):
             logits, past_kv = model(
                 next_ids,
                 pos_ids=step_pos,
@@ -476,7 +475,6 @@ def _rollouts_for_prompt(model: Model, ref_model: Model, tok, prompt_ids: list[i
     target_budget = _effort_budget(cfg, effort)
     gen_cap = min(max(target_budget + 64, cfg.grpo_max_new_tokens), cfg.max_seq_len - len(prompt_ids))
     max_new = max(1, gen_cap)
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     format_reward = float(getattr(cfg, "grpo_format_reward", 0.0))
     budget_penalty = float(getattr(cfg, "grpo_budget_penalty", 0.15))
     completions = _sample_group(model, tok, prompt_ids, cfg.grpo_group_size, max_new, cfg.grpo_temperature, device)
@@ -485,7 +483,7 @@ def _rollouts_for_prompt(model: Model, ref_model: Model, tok, prompt_ids: list[i
         if was_training:
             model.train()
         return []
-    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+    with amp_context(device):
         old_logps = _completion_logprobs_batch(model, prompt_ids, non_empty, device)
         ref_logps = _completion_logprobs_batch(ref_model, prompt_ids, non_empty, device)
     rollouts = []
@@ -524,7 +522,6 @@ def _score_candidate_batch(
     max_target = max(_effort_budget(cfg, c[2]) for c in candidates)
     gen_cap = min(max(max_target + 64, cfg.grpo_max_new_tokens), cfg.max_seq_len - L_max)
     max_new = max(1, gen_cap)
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     format_reward = float(getattr(cfg, "grpo_format_reward", 0.0))
     budget_penalty = float(getattr(cfg, "grpo_budget_penalty", 0.15))
     all_completions = _sample_multi_prompts(
@@ -559,7 +556,7 @@ def _score_candidate_batch(
         if n_correct == 0 or n_correct == len(scored) or float(rewards.std(unbiased=False).item()) == 0.0:
             continue
         comp_only = [s[0] for s in scored]
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        with amp_context(device):
             old_logps = _completion_logprobs_batch(model, prompt_ids, comp_only, device)
             ref_logps = _completion_logprobs_batch(ref_model, prompt_ids, comp_only, device)
         rollouts = []
@@ -736,7 +733,7 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
     rl_cfg = Config(**{k: (False if k == "use_mtp" else v) for k, v in vars(cfg).items()})
     ckpt_payload = None
     if checkpoint and os.path.exists(checkpoint):
-        ckpt_payload = torch.load(checkpoint, map_location=device, weights_only=False)
+        ckpt_payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
         raw_state = ckpt_payload["model"] if (isinstance(ckpt_payload, dict) and "model" in ckpt_payload) else ckpt_payload
         clean_state = _strip_compile_prefix(raw_state) if isinstance(raw_state, dict) else None
         apply_arch_from_checkpoint(rl_cfg, ckpt_payload, clean_state)
@@ -744,6 +741,7 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
     ref_model = Model(rl_cfg).to(device)
     start_step = 0
     optimizer = build_adamw(model, lr=cfg.grpo_lr, weight_decay=0.0)
+    scaler = make_grad_scaler(device)
     if ckpt_payload is not None:
         if isinstance(ckpt_payload, dict) and "model" in ckpt_payload:
             clean_m = {k: v for k, v in _strip_compile_prefix(ckpt_payload["model"]).items() if not k.startswith("mtp.")}
@@ -755,10 +753,11 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                 ref_model.load_state_dict(model.state_dict())
             if "ref_model" in ckpt_payload and "optimizer" in ckpt_payload:
                 optimizer.load_state_dict(ckpt_payload["optimizer"])
+                move_optimizer_state(optimizer, device)
                 start_step = int(ckpt_payload.get("step", 0))
                 if "rng_torch" in ckpt_payload:
                     torch.set_rng_state(ckpt_payload["rng_torch"].cpu())
-                if ckpt_payload.get("rng_cuda") is not None and torch.cuda.is_available():
+                if ckpt_payload.get("rng_cuda") is not None and device.type == "cuda" and torch.cuda.is_available():
                     cuda_states = [s.cpu() for s in ckpt_payload["rng_cuda"]]
                     if len(cuda_states) == torch.cuda.device_count():
                         torch.cuda.set_rng_state_all(cuda_states)
@@ -792,7 +791,6 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
     tau_neg = float(getattr(cfg, "grpo_tau_neg", 1.05))
     max_resample_factor = max(1, getattr(cfg, "grpo_max_resample_factor", 4))
     eval_interval = getattr(cfg, "grpo_eval_interval", 25)
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     stream_epoch = start_step + rank * 100_003
     prompt_iter = iter(_prompt_stream(cfg, seed_offset=stream_epoch))
     effort_rng = random.Random(cfg.seed + start_step + 77 + rank * 997)
@@ -866,7 +864,7 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
             if total_tokens > 0 and local_seqs > 0:
                 for prompt_ids, rollouts, advantages in active_groups:
                     comp_list = [r[0] for r in rollouts]
-                    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                    with amp_context(device):
                         new_logps = _completion_logprobs_batch(model, prompt_ids, comp_list, device)
                         group_loss = torch.zeros((), dtype=torch.float32, device=device)
                         for new_logp, (_, old_logp, ref_logp, _, _), adv in zip(new_logps, rollouts, advantages):
@@ -901,15 +899,18 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                                 loss_sum += float(seq_loss.item())
                             group_loss = group_loss + loss_piece
                     if group_loss.requires_grad:
-                        group_loss.backward()
+                        scaler.scale(group_loss).backward()
             if is_ddp:
                 for p in model.parameters():
                     if p.requires_grad:
                         if p.grad is None:
                             p.grad = torch.zeros_like(p)
                         dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+            if scaler.is_enabled():
+                scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-            optimizer.step()
+            scaler.step(optimizer)
+            scaler.update()
         last_completed = step
         if is_ddp:
             stats = torch.tensor([reward_sum, float(reward_count), loss_sum, float(len(active_groups))], device=device, dtype=torch.float64)

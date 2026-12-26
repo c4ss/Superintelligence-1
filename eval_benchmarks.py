@@ -13,6 +13,7 @@ REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 if REPO_DIR not in sys.path:
     sys.path.insert(0, REPO_DIR)
 
+from device_utils import resolve_hf_dtype
 from grpo import _normalize_answer, _sample_multi_prompts, extract_answer
 from sft import effort_system_prompt
 
@@ -199,7 +200,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--output", type=str, required=True, help="Path to write output JSON summary")
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--tasks", type=str, default="arc_easy,arc_challenge,hellaswag,piqa,winogrande,sciq")
-    p.add_argument("--dtype", type=str, default="bfloat16")
+    p.add_argument("--dtype", type=str, default="auto", help="Model dtype ('auto' -> bf16 on Ampere+/TPU, fp16 on T4, fp32 on CPU)")
     p.add_argument("--skip-lm-eval", action="store_true")
     p.add_argument("--skip-reasoning", action="store_true")
     p.add_argument("--maj-k", type=int, default=1, help="Samples per prompt (1=greedy pass@1; >1 enables maj@k/pass@k)")
@@ -208,20 +209,21 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--effort", type=str, default="medium")
     args = p.parse_args(argv)
 
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    resolved_dtype = resolve_hf_dtype(device, args.dtype)
     results: dict = {
         "model": args.model,
-        "dtype": args.dtype,
+        "dtype": resolved_dtype,
         "batch_size": args.batch_size,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
     if not args.skip_lm_eval:
         lm_dir = os.path.splitext(args.output)[0] + "_lm_eval"
-        results["lm_eval"] = _run_lm_eval(args.model, args.tasks, args.batch_size, lm_dir, dtype=args.dtype)
+        results["lm_eval"] = _run_lm_eval(args.model, args.tasks, args.batch_size, lm_dir, dtype=resolved_dtype)
 
     if not args.skip_reasoning:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        torch_dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float32
+        torch_dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16}.get(resolved_dtype, torch.float32)
         tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
         if tok.pad_token_id is None:
             tok.pad_token = tok.eos_token

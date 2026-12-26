@@ -11,6 +11,15 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from config import Config
 from checkpoints import build_payload, read_status, save_payload, save_status, stage_paths
 from data import build_eval_loader, build_loader, dropped_sources
+from device_utils import (
+    amp_context,
+    is_ampere_or_newer,
+    is_xla_device,
+    make_grad_scaler,
+    move_optimizer_state,
+    select_device,
+    xla_sync,
+)
 from model import Model, build_flex_masks
 
 _ADAMW_HAS_FUSED = "fused" in inspect.signature(optim.AdamW).parameters
@@ -57,17 +66,22 @@ def _orthogonalize(G: torch.Tensor, steps: int = 5, ortho: str = "polar_switch")
     X = G.float()
     norm = X.norm()
     if ortho == "polar_switch":
-        X = (X / (norm + 1e-7)).to(torch.float16 if G.is_cuda else torch.float32)
+        X = (X / (norm + 1e-7)).to(torch.float16 if G.is_cuda else (torch.bfloat16 if G.device.type == "xla" else torch.float32))
         transposed = X.size(0) > X.size(1)
         if transposed:
             X = X.transpose(0, 1)
         work = [None, None]
+        is_xla = G.device.type == "xla"
+        eye_buf = torch.eye(X.size(0), device=X.device, dtype=X.dtype) if is_xla else None
         for circuit in _POLAR_SWITCH_PS2_55:
             work[0] = X @ X.transpose(0, 1)
             for dst, src, add, alpha, beta, diag in circuit:
                 B = torch.addmm(work[add], work[src], work[src], beta=beta, alpha=alpha)
                 if diag != 0.0:
-                    B.diagonal().add_(diag)
+                    if is_xla:
+                        B = B + eye_buf * diag
+                    else:
+                        B.diagonal().add_(diag)
                 work[dst] = B
             X = work[circuit[-1][0]] @ X
         if transposed:
@@ -75,7 +89,8 @@ def _orthogonalize(G: torch.Tensor, steps: int = 5, ortho: str = "polar_switch")
         return X.to(G.dtype)
     polar_express = ortho == "polar_express"
     scale = (norm * 1.01 + 1e-7) if polar_express else (norm + 1e-7)
-    X = (X / scale).to(torch.bfloat16 if (G.is_cuda and torch.cuda.is_bf16_supported()) else torch.float32)
+    use_bf16_ortho = (G.device.type == "xla") or (G.is_cuda and torch.cuda.is_bf16_supported())
+    X = (X / scale).to(torch.bfloat16 if use_bf16_ortho else torch.float32)
     transposed = X.size(0) > X.size(1)
     if transposed:
         X = X.transpose(0, 1)
@@ -137,6 +152,9 @@ class Muon(optim.Optimizer):
                 if "momentum_buffer" not in state:
                     state["momentum_buffer"] = torch.zeros_like(g)
                 buf = state["momentum_buffer"]
+                if buf.device != p.device:
+                    buf = buf.to(p.device)
+                    state["momentum_buffer"] = buf
                 buf.mul_(momentum).add_(g)
                 update = g.add(buf, alpha=momentum) if group["nesterov"] else buf
                 update = _orthogonalize(update, group["ns_steps"], ortho=ortho)
@@ -144,6 +162,9 @@ class Muon(optim.Optimizer):
                     if "second_momentum_buffer" not in state:
                         state["second_momentum_buffer"] = torch.zeros_like(p[..., 0:1])
                     v_buf = state["second_momentum_buffer"]
+                    if v_buf.device != p.device:
+                        v_buf = v_buf.to(p.device)
+                        state["second_momentum_buffer"] = v_buf
                     vnorm = update.float().norm(dim=(-2, -1), keepdim=True)
                     v_mean = torch.mean(update.float() * update.float(), dim=-1, keepdim=True).to(v_buf.dtype)
                     v_buf.lerp_(v_mean, 1.0 - beta2)
@@ -271,22 +292,26 @@ def _lr_multiplier(step: int, total_steps: int, warmup_steps: int, min_ratio: fl
 def evaluate(model: Model, cfg: Config, tok, device: torch.device) -> tuple[float, float]:
     was_training = model.training
     model.eval()
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    is_xla = is_xla_device(device)
     total_loss = 0.0
     correct = 0
     tokens = 0
     eos_id = getattr(tok, "eos_token_id", None)
     for xb, yb in build_eval_loader(cfg, tok):
-        xb = xb.to(device, non_blocking=True)
-        yb = yb.to(device, non_blocking=True)
+        xb = xb.to(device, non_blocking=not is_xla)
+        yb = yb.to(device, non_blocking=not is_xla)
         targets = yb.masked_fill(xb == eos_id, -100) if eos_id is not None else yb
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        with amp_context(device):
             logits = model(xb, eos_token_id=eos_id)
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-100, reduction="sum")
         mask = targets != -100
+        batch_corr = ((logits.argmax(dim=-1) == targets) & mask).sum()
+        batch_toks = mask.sum()
+        if is_xla:
+            xla_sync(device)
         total_loss += loss.item()
-        correct += int(((logits.argmax(dim=-1) == targets) & mask).sum().item())
-        tokens += int(mask.sum().item())
+        correct += int(batch_corr.item())
+        tokens += int(batch_toks.item())
     if was_training:
         model.train()
     if tokens == 0:
@@ -304,7 +329,6 @@ def _set_lr(optimizers, mult: float) -> None:
 def sample_text(model: Model, tok, prompt: str, max_new_tokens: int, device: torch.device, temperature: float = 0.8, top_k: int = 50) -> str:
     was_training = model.training
     model.eval()
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     ids = tok(prompt, add_special_tokens=False).input_ids
     if not ids:
         ids = [tok.bos_token_id if tok.bos_token_id is not None else 0]
@@ -316,7 +340,7 @@ def sample_text(model: Model, tok, prompt: str, max_new_tokens: int, device: tor
         if past_kv is not None and past_kv[0][0].shape[2] >= model.cfg.max_seq_len:
             break
         step_in = x if past_kv is None else x[:, -1:]
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        with amp_context(device):
             logits, past_kv = model(step_in, past_key_values=past_kv, use_cache=True)
         next_logits = logits[:, -1, :].float()
         if temperature <= 0.0:
@@ -363,7 +387,7 @@ def save_checkpoint(path: str, step: int, tokens_seen: int, model: Model, muon: 
 
 
 def load_model_checkpoint(path: str, model: Model, device: torch.device) -> None:
-    payload = torch.load(path, map_location=device, weights_only=False)
+    payload = torch.load(path, map_location="cpu", weights_only=False)
     state = payload["model"] if isinstance(payload, dict) and "model" in payload else payload
     clean = _strip_compile_prefix(state)
     has_mtp = getattr(model, "mtp", None) is not None
@@ -375,15 +399,17 @@ def load_model_checkpoint(path: str, model: Model, device: torch.device) -> None
 
 
 def load_checkpoint(path: str, model: Model, muon: Muon, adam: optim.AdamW, device: torch.device) -> tuple[int, int]:
-    payload = torch.load(path, map_location=device, weights_only=False)
+    payload = torch.load(path, map_location="cpu", weights_only=False)
     model.load_state_dict(_strip_compile_prefix(payload["model"]))
     if getattr(model.cfg, "tie_embeddings", True):
         model.lm_head.weight = model.tok_emb.weight
     muon.load_state_dict(payload["muon"])
     adam.load_state_dict(payload["adam"])
+    move_optimizer_state(muon, device)
+    move_optimizer_state(adam, device)
     if "rng_torch" in payload:
         torch.set_rng_state(payload["rng_torch"].cpu())
-    if payload.get("rng_cuda") is not None and torch.cuda.is_available():
+    if payload.get("rng_cuda") is not None and device.type == "cuda" and torch.cuda.is_available():
         cuda_states = [s.cpu() for s in payload["rng_cuda"]]
         if len(cuda_states) == torch.cuda.device_count():
             torch.cuda.set_rng_state_all(cuda_states)
@@ -421,20 +447,15 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
     rank, world, local_rank, is_ddp = _dist_info()
     is_main = rank == 0
     if device is None:
-        if torch.cuda.is_available():
-            if is_ddp:
-                torch.cuda.set_device(local_rank)
-                device = torch.device(f"cuda:{local_rank}")
-            else:
-                device = torch.device("cuda")
-        else:
-            device = torch.device("cpu")
+        device = select_device(local_rank, is_ddp)
+    is_xla = is_xla_device(device)
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
     torch.manual_seed(cfg.seed + rank)
     raw_model = Model(cfg).to(device)
     muon, adam = build_optimizers(raw_model, cfg)
     optimizers = (muon, adam)
+    scaler = make_grad_scaler(device)
     start_step = 0
     tokens_seen = 0
     ckpt_path = resume_path or getattr(cfg, "resume_path", None)
@@ -453,7 +474,7 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
             save_status(cfg, "pretrain", complete=True, step=start_step, metric_name=metric_name, latest_metric=latest_metric, best_metric=best_metric)
         return raw_model
     train_model = raw_model
-    use_compile = device.type == "cuda" and getattr(cfg, "compile_model", True)
+    use_compile = (device.type == "cuda") and getattr(cfg, "compile_model", True)
     if use_compile:
         try:
             train_model = torch.compile(raw_model)
@@ -465,7 +486,7 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
     if is_ddp:
         ddp_kwargs = {"device_ids": [local_rank]} if device.type == "cuda" else {}
         train_model = DDP(train_model, **ddp_kwargs)
-    use_flex = use_compile
+    use_flex = use_compile and is_ampere_or_newer(device)
     use_mtp = getattr(raw_model, "mtp", None) is not None and float(getattr(cfg, "mtp_loss_weight", 0.0)) > 0.0
     mtp_weight = float(getattr(cfg, "mtp_loss_weight", 0.1))
     rank_seed_offset = start_step + rank * 100_003
@@ -475,7 +496,6 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
     cooldown_fraction = getattr(cfg, "cooldown_fraction", 0.0)
     phase1_fraction = min(1.0, max(0.0, float(getattr(cfg, "phase1_fraction", 0.7))))
     phase_boundary = int(total_steps * phase1_fraction)
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     log_interval = getattr(cfg, "log_interval", 10)
     eval_interval = getattr(cfg, "eval_interval", 0)
     sample_interval = getattr(cfg, "sample_interval", 500)
@@ -496,9 +516,9 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
             raw_model.route_temp.fill_(cur_temp)
         for opt in optimizers:
             opt.zero_grad(set_to_none=True)
-        step_loss = 0.0
-        step_correct = 0
-        step_tokens = 0
+        step_loss_t = torch.zeros((), dtype=torch.float32, device=device)
+        step_correct_t = torch.zeros((), dtype=torch.float32, device=device)
+        step_tokens_t = torch.zeros((), dtype=torch.float32, device=device)
         micro_done = 0
         for micro_idx in range(grad_accum):
             try:
@@ -509,8 +529,8 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
                     xb, yb = next(data_iter)
                 except StopIteration:
                     break
-            xb = xb.to(device, non_blocking=True)
-            yb = yb.to(device, non_blocking=True)
+            xb = xb.to(device, non_blocking=not is_xla)
+            yb = yb.to(device, non_blocking=not is_xla)
             eos_id = getattr(tok, "eos_token_id", None)
             block_masks = None
             if use_flex:
@@ -524,13 +544,13 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
             sync_ctx = train_model.no_sync() if (is_ddp and micro_idx < grad_accum - 1) else contextlib.nullcontext()
             with sync_ctx:
                 try:
-                    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                    with amp_context(device):
                         logits, targets, main_loss, total_loss = _compute_pretrain_loss(
                             train_model, xb, yb, eos_id, block_masks, use_mtp, mtp_weight,
                             raw_model=raw_model, loop_ponder_coef=loop_ponder_coef,
                         )
                         loss = total_loss / grad_accum
-                    loss.backward()
+                    scaler.scale(loss).backward()
                 except Exception as exc:
                     if use_compile:
                         if is_main:
@@ -540,20 +560,22 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
                         train_model = DDP(raw_model, device_ids=[local_rank] if device.type == "cuda" else None) if is_ddp else raw_model
                         for opt in optimizers:
                             opt.zero_grad(set_to_none=True)
-                        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                        with amp_context(device):
                             logits, targets, main_loss, total_loss = _compute_pretrain_loss(
                                 train_model, xb, yb, eos_id, None, use_mtp, mtp_weight,
                                 raw_model=raw_model, loop_ponder_coef=loop_ponder_coef,
                             )
                             loss = total_loss / grad_accum
-                        loss.backward()
+                        scaler.scale(loss).backward()
                     else:
                         raise
             with torch.no_grad():
                 mask = targets != -100
-                step_loss += main_loss.item()
-                step_correct += int(((logits.argmax(dim=-1) == targets) & mask).sum().item())
-                step_tokens += int(mask.sum().item())
+                step_loss_t = step_loss_t + main_loss.detach().float()
+                step_correct_t = step_correct_t + ((logits.argmax(dim=-1) == targets) & mask).sum().float()
+                step_tokens_t = step_tokens_t + mask.sum().float()
+            if is_xla and micro_idx < grad_accum - 1:
+                xla_sync(device)
             micro_done += 1
         if micro_done == 0:
             break
@@ -562,9 +584,18 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
             for p in raw_model.parameters():
                 if p.grad is not None:
                     p.grad.mul_(scale)
+        if scaler.is_enabled():
+            for opt in optimizers:
+                scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip)
         for opt in optimizers:
-            opt.step()
+            scaler.step(opt)
+        scaler.update()
+        if is_xla:
+            xla_sync(device)
+        step_loss = float(step_loss_t.item())
+        step_correct = int(step_correct_t.item())
+        step_tokens = int(step_tokens_t.item())
         if is_ddp:
             stats = torch.tensor([step_loss / micro_done, float(step_correct), float(step_tokens)], device=device)
             dist.all_reduce(stats, op=dist.ReduceOp.SUM)

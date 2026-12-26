@@ -9,6 +9,7 @@ import torch
 
 from checkpoints import apply_arch_from_checkpoint, build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
+from device_utils import amp_context, make_grad_scaler, move_optimizer_state
 from export import _strip_compile_prefix
 from grpo import (
     _completion_logprobs_batch,
@@ -112,7 +113,7 @@ def train_grpo_r2(
     latest_metric = status.get("latest_metric") if isinstance(status.get("latest_metric"), (int, float)) else None
     metric_name = status.get("metric_name")
 
-    payload = torch.load(load_path, map_location=device, weights_only=False) if load_path and os.path.exists(load_path) else None
+    payload = torch.load(load_path, map_location="cpu", weights_only=False) if load_path and os.path.exists(load_path) else None
     if payload is not None:
         state = _strip_compile_prefix(payload["model"] if isinstance(payload, dict) and "model" in payload else payload)
         apply_arch_from_checkpoint(r2_cfg, payload, state)
@@ -122,6 +123,7 @@ def train_grpo_r2(
     model = Model(r2_cfg).to(device)
     ref_model = Model(r2_cfg).to(device)
     optimizer = build_adamw(model, lr=r2_cfg.grpo_lr, weight_decay=0.0)
+    scaler = make_grad_scaler(device)
 
     if state is not None:
         model.load_state_dict(state, strict=True)
@@ -129,6 +131,7 @@ def train_grpo_r2(
         ref_model.load_state_dict(_strip_compile_prefix(payload["ref_model"]), strict=True)
         if "optimizer" in payload:
             optimizer.load_state_dict(payload["optimizer"])
+            move_optimizer_state(optimizer, device)
         start_step = int(payload.get("step", 0))
         metrics_prev = payload.get("metrics") or {}
         if isinstance(metrics_prev.get("best_val_acc"), (int, float)):
@@ -160,7 +163,6 @@ def train_grpo_r2(
     tau_pos = float(getattr(r2_cfg, "grpo_tau_pos", 1.0))
     tau_neg = float(getattr(r2_cfg, "grpo_tau_neg", 1.05))
     max_resample_factor = max(1, getattr(r2_cfg, "grpo_max_resample_factor", 8))
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     stream_epoch = start_step + 17
     prompt_iter = iter(_prompt_stream(r2_cfg, seed_offset=stream_epoch))
     effort_rng = random.Random(r2_cfg.seed + start_step + 99)
@@ -211,7 +213,7 @@ def train_grpo_r2(
         if total_tokens > 0 and total_seqs > 0:
             for prompt_ids, rollouts, advantages in active_groups:
                 comp_list = [r[0] for r in rollouts]
-                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                with amp_context(device):
                     new_logps = _completion_logprobs_batch(model, prompt_ids, comp_list, device)
                     group_loss = torch.zeros((), dtype=torch.float32, device=device)
                     for new_logp, (_, old_logp, ref_logp, _, _), adv in zip(new_logps, rollouts, advantages):
@@ -227,9 +229,12 @@ def train_grpo_r2(
                         loss_sum += float(seq_loss.item())
                         group_loss = group_loss + loss_piece
                 if group_loss.requires_grad:
-                    group_loss.backward()
+                    scaler.scale(group_loss).backward()
+            if scaler.is_enabled():
+                scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), r2_cfg.grad_clip)
-            optimizer.step()
+            scaler.step(optimizer)
+            scaler.update()
 
         avg_reward = reward_sum / max(1, reward_count)
         avg_loss = loss_sum / max(1, total_seqs)

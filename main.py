@@ -12,6 +12,7 @@ from checkpoints import (
     stage_paths,
 )
 from config import Config
+from device_utils import amp_dtype, select_device
 from export import export_latest_completed_stage
 from grpo import train_grpo
 from grpo_r2 import train_grpo_r2
@@ -123,14 +124,11 @@ def main(argv: list[str] | None = None):
     start = time.time()
     rank, world, local_rank, is_ddp = _dist_info()
     is_main = rank == 0
-    if torch.cuda.is_available():
-        if is_ddp:
-            torch.cuda.set_device(local_rank)
-            device = torch.device(f"cuda:{local_rank}")
-        else:
-            device = torch.device("cuda")
-    else:
-        device = torch.device("cpu")
+    if torch.cuda.is_available() and is_ddp:
+        torch.cuda.set_device(local_rank)
+    device = select_device(local_rank, is_ddp)
+    precision_dt, precision_on = amp_dtype(device)
+    precision_label = str(precision_dt).removeprefix("torch.") if precision_on else "float32"
 
     cfg = _apply_args(Config(), args)
     if cfg.drive_dir:
@@ -148,7 +146,7 @@ def main(argv: list[str] | None = None):
     if is_main:
         loop_tag = f"self={cfg.self_loop_max}, macro={cfg.macro_loops}" if (cfg.self_loop_max > 1 or cfg.macro_loops > 0) else "baseline"
         print(
-            f"Initialized: {(time.time() - start) * 1000:.2f} ms | device: {device} | world: {world} | "
+            f"Initialized: {(time.time() - start) * 1000:.2f} ms | device: {device} ({precision_label}) | world: {world} | "
             f"params: {n_params / 1e6:.2f}M | seed: {cfg.seed} | arch: {loop_tag} | stages: {','.join(stages)}"
         )
         print("―" * 22)
