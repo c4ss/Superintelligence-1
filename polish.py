@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 from datasets import load_dataset
 
-from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
+from checkpoints import apply_arch_from_checkpoint, build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
 from export import _strip_compile_prefix
 from model import Model
@@ -412,11 +412,7 @@ def _pack_batch(samples: list[tuple[list[int], list[int], bool]], pad_id: int) -
 
 def _resolve_model_cfg(cfg: Config, payload, clean_state: dict[str, torch.Tensor]) -> Config:
     model_cfg = copy.deepcopy(cfg)
-    ckpt_cfg = payload.get("config") if isinstance(payload, dict) else None
-    if isinstance(ckpt_cfg, dict) and ckpt_cfg.get("attn_res_blocks") is not None:
-        model_cfg.attn_res_blocks = int(ckpt_cfg["attn_res_blocks"])
-    if not any(k.startswith("final_attn_res.") for k in clean_state):
-        model_cfg.attn_res_blocks = 0
+    apply_arch_from_checkpoint(model_cfg, payload, clean_state)
     return model_cfg
 
 

@@ -1,10 +1,104 @@
 import json
 import os
+import shutil
 import torch
 
 FORMAT = "reasoning-lm-checkpoint-v1"
 TOKENIZER_NAME = "microsoft/Phi-3-mini-4k-instruct"
 STAGES = ("pretrain", "sft", "grpo", "polish", "grpo_r2")
+ARCH_FIELDS = (
+    "attn_res_blocks",
+    "self_loop_max",
+    "self_loop_gate_init",
+    "macro_loops",
+    "loop_route_temp",
+    "loop_route_temp_min",
+    "loop_ponder_coef",
+)
+_DRIVE_DIR: str | None = None
+
+
+def set_drive_dir(path: str | None) -> None:
+    global _DRIVE_DIR
+    _DRIVE_DIR = path.strip() if isinstance(path, str) and path.strip() else None
+
+
+def get_drive_dir() -> str | None:
+    return _DRIVE_DIR
+
+
+def _drive_mirror_path(local_path: str, drive_dir: str) -> str:
+    rel = local_path
+    if os.path.isabs(local_path):
+        rel_cwd = os.path.relpath(local_path, os.getcwd())
+        if rel_cwd.startswith(".."):
+            rel = os.path.relpath(local_path, os.path.sep)
+        else:
+            rel = rel_cwd
+    return os.path.join(drive_dir, rel)
+
+
+def _atomic_copy(src: str, dst: str) -> None:
+    parent = os.path.dirname(dst)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_dst = f"{dst}.tmp"
+    shutil.copy2(src, tmp_dst)
+    os.replace(tmp_dst, dst)
+
+
+def _sync_to_drive(local_path: str) -> None:
+    if not _DRIVE_DIR or not os.path.exists(local_path):
+        return
+    try:
+        dst = _drive_mirror_path(local_path, _DRIVE_DIR)
+        if os.path.realpath(local_path) == os.path.realpath(dst):
+            return
+        _atomic_copy(local_path, dst)
+    except Exception as exc:
+        print(f"[drive] warning: failed to sync {local_path} -> {_DRIVE_DIR}: {type(exc).__name__}: {exc}", flush=True)
+
+
+def restore_from_drive(cfg, drive_dir: str | None) -> list[str]:
+    if not drive_dir or not os.path.exists(drive_dir):
+        return []
+    restored: list[str] = []
+    for stage in STAGES:
+        for local_path in stage_paths(cfg, stage):
+            src = _drive_mirror_path(local_path, drive_dir)
+            if not os.path.exists(src):
+                continue
+            if os.path.realpath(src) == os.path.realpath(local_path):
+                continue
+            if (not os.path.exists(local_path)) or (os.path.getmtime(src) > os.path.getmtime(local_path)):
+                _atomic_copy(src, local_path)
+                restored.append(local_path)
+    return restored
+
+
+def apply_arch_from_checkpoint(cfg, payload, clean_state: dict[str, torch.Tensor] | None = None):
+    ckpt_cfg = payload.get("config") if isinstance(payload, dict) else None
+    if isinstance(ckpt_cfg, dict):
+        for field in ARCH_FIELDS:
+            if ckpt_cfg.get(field) is not None and hasattr(cfg, field):
+                cur = getattr(cfg, field)
+                val = ckpt_cfg[field]
+                if isinstance(cur, bool):
+                    setattr(cfg, field, bool(val))
+                elif isinstance(cur, int):
+                    setattr(cfg, field, int(val))
+                elif isinstance(cur, float):
+                    setattr(cfg, field, float(val))
+                else:
+                    setattr(cfg, field, val)
+    if clean_state is not None:
+        if not any(k.startswith("final_attn_res.") for k in clean_state):
+            cfg.attn_res_blocks = 0
+        if not any(".self_loop_gate." in k for k in clean_state):
+            cfg.self_loop_max = 1
+        if "jump_bias" not in clean_state:
+            cfg.macro_loops = 0
+    return cfg
 
 
 def stage_paths(cfg, stage: str) -> tuple[str, str, str]:
@@ -47,6 +141,7 @@ def save_payload(path: str, payload: dict) -> None:
     tmp_path = f"{path}.tmp"
     torch.save(payload, tmp_path)
     os.replace(tmp_path, path)
+    _sync_to_drive(path)
 
 
 def read_status(cfg, stage: str) -> dict:
@@ -79,6 +174,7 @@ def save_status(cfg, stage: str, *, complete: bool, step: int, metric_name: str 
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
     os.replace(tmp_path, status_path)
+    _sync_to_drive(status_path)
 
 
 def stage_complete(cfg, stage: str) -> bool:

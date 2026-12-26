@@ -33,6 +33,12 @@ class ReasoningLMConfig(PretrainedConfig):
         value_residual=True,
         gated_attention=True,
         attn_res_blocks=5,
+        self_loop_max=1,
+        self_loop_gate_init=-2.0,
+        macro_loops=0,
+        loop_route_temp=1.0,
+        loop_route_temp_min=0.25,
+        loop_ponder_coef=0.01,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -53,6 +59,12 @@ class ReasoningLMConfig(PretrainedConfig):
         self.value_residual = value_residual
         self.gated_attention = gated_attention
         self.attn_res_blocks = attn_res_blocks
+        self.self_loop_max = self_loop_max
+        self.self_loop_gate_init = self_loop_gate_init
+        self.macro_loops = macro_loops
+        self.loop_route_temp = loop_route_temp
+        self.loop_route_temp_min = loop_route_temp_min
+        self.loop_ponder_coef = loop_ponder_coef
 
 
 class ReasoningLMForCausalLM(PreTrainedModel, GenerationMixin):
@@ -81,6 +93,13 @@ class ReasoningLMForCausalLM(PreTrainedModel, GenerationMixin):
             value_residual=bool(getattr(config, "value_residual", False)),
             gated_attention=bool(getattr(config, "gated_attention", False)),
             attn_res_blocks=int(getattr(config, "attn_res_blocks", 0)),
+            self_loop_max=int(getattr(config, "self_loop_max", 1)),
+            self_loop_gate_init=float(getattr(config, "self_loop_gate_init", -2.0)),
+            macro_loops=int(getattr(config, "macro_loops", 0)),
+            loop_route_temp=float(getattr(config, "loop_route_temp", 1.0)),
+            loop_route_temp_min=float(getattr(config, "loop_route_temp_min", 0.25)),
+            loop_ponder_coef=float(getattr(config, "loop_ponder_coef", 0.01)),
+            grad_checkpoint=False,
             dropout=0.0,
         )
         self.inner = Model(cfg)
@@ -101,9 +120,10 @@ class ReasoningLMForCausalLM(PreTrainedModel, GenerationMixin):
 
     def prepare_inputs_for_generation(self, input_ids, past_key_values=None, use_cache=True, **kwargs):
         max_len = self.config.max_position_embeddings
+        expected_slots = getattr(self.inner, "num_kv_slots", len(self.inner.layers))
         valid_past = (
             isinstance(past_key_values, (list, tuple))
-            and len(past_key_values) == len(self.inner.layers)
+            and len(past_key_values) == expected_slots
         )
         if valid_past and past_key_values[0][0].shape[2] < max_len:
             input_ids = input_ids[:, -1:]
@@ -121,9 +141,10 @@ class ReasoningLMForCausalLM(PreTrainedModel, GenerationMixin):
     def forward(self, input_ids=None, labels=None, attention_mask=None, past_key_values=None, use_cache=None, **kwargs):
         if input_ids is None:
             raise ValueError("input_ids must be provided")
+        expected_slots = getattr(self.inner, "num_kv_slots", len(self.inner.layers))
         valid_past = (
             isinstance(past_key_values, (list, tuple))
-            and len(past_key_values) == len(self.inner.layers)
+            and len(past_key_values) == expected_slots
         )
         past = past_key_values if valid_past else None
         pos_ids = None
@@ -195,8 +216,13 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
     if not isinstance(cfg, dict):
         cfg = vars(cfg)
     merged = {**defaults, **{k: v for k, v in cfg.items() if v is not None}}
-    if not any(k.startswith("final_attn_res.") for k in _strip_compile_prefix(state)):
+    clean_state = _strip_compile_prefix(state)
+    if not any(k.startswith("final_attn_res.") for k in clean_state):
         merged["attn_res_blocks"] = 0
+    if not any(".self_loop_gate." in k for k in clean_state):
+        merged["self_loop_max"] = 1
+    if "jump_bias" not in clean_state:
+        merged["macro_loops"] = 0
     tie_emb = bool(merged["tie_embeddings"])
     os.makedirs(output_dir, exist_ok=True)
     hf_state = to_hf_state_dict(state, tie_embeddings=tie_emb)
@@ -253,6 +279,12 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
         "value_residual": bool(merged["value_residual"]),
         "gated_attention": bool(merged["gated_attention"]),
         "attn_res_blocks": int(merged["attn_res_blocks"]),
+        "self_loop_max": int(merged["self_loop_max"]),
+        "self_loop_gate_init": float(merged["self_loop_gate_init"]),
+        "macro_loops": int(merged["macro_loops"]),
+        "loop_route_temp": float(merged["loop_route_temp"]),
+        "loop_route_temp_min": float(merged["loop_route_temp_min"]),
+        "loop_ponder_coef": float(merged["loop_ponder_coef"]),
         "tokenizer_name_or_path": tokenizer_name,
         "checkpoint_format": ckpt_format,
     }

@@ -174,6 +174,10 @@ _MUON_SUFFIXES = (
 )
 
 
+def _is_loop_param(name: str) -> bool:
+    return any(tok in name for tok in ("loop", "jump", "route"))
+
+
 def build_adamw(model: Model, lr: float, weight_decay: float = 0.0, betas: tuple[float, float] = (0.9, 0.95), eps: float = 1e-8) -> optim.AdamW:
     decay = []
     nodecay = []
@@ -185,7 +189,7 @@ def build_adamw(model: Model, lr: float, weight_decay: float = 0.0, betas: tuple
         seen.add(p)
         if not p.is_cuda:
             all_cuda = False
-        if weight_decay > 0.0 and p.ndim >= 2 and "emb" not in name and "lm_head" not in name:
+        if weight_decay > 0.0 and p.ndim >= 2 and "emb" not in name and "lm_head" not in name and not _is_loop_param(name):
             decay.append(p)
         else:
             nodecay.append(p)
@@ -208,7 +212,10 @@ def build_optimizers(model: Model, cfg: Config) -> tuple[Muon, optim.AdamW]:
         if not p.requires_grad or p in seen:
             continue
         seen.add(p)
-        if p.ndim >= 2 and name.endswith(_MUON_SUFFIXES):
+        if _is_loop_param(name):
+            adam_nodecay.append(p)
+            all_adam_cuda = all_adam_cuda and p.is_cuda
+        elif p.ndim >= 2 and name.endswith(_MUON_SUFFIXES):
             muon_params.append(p)
         elif p.ndim >= 2 and "emb" not in name and "lm_head" not in name:
             adam_decay.append(p)
@@ -359,9 +366,10 @@ def load_model_checkpoint(path: str, model: Model, device: torch.device) -> None
     payload = torch.load(path, map_location=device, weights_only=False)
     state = payload["model"] if isinstance(payload, dict) and "model" in payload else payload
     clean = _strip_compile_prefix(state)
-    if model.mtp is None:
+    has_mtp = getattr(model, "mtp", None) is not None
+    if not has_mtp:
         clean = {k: v for k, v in clean.items() if not k.startswith("mtp.")}
-    model.load_state_dict(clean, strict=model.mtp is not None)
+    model.load_state_dict(clean, strict=True)
     if getattr(model.cfg, "tie_embeddings", True):
         model.lm_head.weight = model.tok_emb.weight
 
@@ -384,7 +392,7 @@ def load_checkpoint(path: str, model: Model, muon: Muon, adam: optim.AdamW, devi
     return int(payload["step"]), int(payload["tokens_seen"])
 
 
-def _compute_pretrain_loss(model_fn, xb: torch.Tensor, yb: torch.Tensor, eos_id: int | None, block_masks, use_mtp: bool, mtp_weight: float):
+def _compute_pretrain_loss(model_fn, xb: torch.Tensor, yb: torch.Tensor, eos_id: int | None, block_masks, use_mtp: bool, mtp_weight: float, raw_model: Model | None = None, loop_ponder_coef: float = 0.0):
     targets = yb.masked_fill(xb == eos_id, -100) if eos_id is not None else yb
     if use_mtp and xb.shape[1] > 2:
         logits, mtp_logits = model_fn(xb, eos_token_id=eos_id, block_masks=block_masks, return_mtp=True)
@@ -398,10 +406,15 @@ def _compute_pretrain_loss(model_fn, xb: torch.Tensor, yb: torch.Tensor, eos_id:
             total_loss = main_loss + mtp_weight * mtp_loss
         else:
             total_loss = main_loss
-        return logits, targets, main_loss, total_loss
-    logits = model_fn(xb, eos_token_id=eos_id, block_masks=block_masks)
-    main_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-100)
-    return logits, targets, main_loss, main_loss
+    else:
+        logits = model_fn(xb, eos_token_id=eos_id, block_masks=block_masks)
+        main_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-100)
+        total_loss = main_loss
+    if raw_model is not None and loop_ponder_coef > 0.0:
+        aux_loss = getattr(raw_model, "last_aux_loss", None)
+        if aux_loss is not None:
+            total_loss = total_loss + loop_ponder_coef * aux_loss.to(dtype=total_loss.dtype)
+    return logits, targets, main_loss, total_loss
 
 
 def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str | None = None) -> Model:
@@ -469,11 +482,18 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
     sample_tokens = getattr(cfg, "sample_tokens", 64)
     sample_prompt = getattr(cfg, "sample_prompt", "The")
     save_interval = getattr(cfg, "save_interval", 0)
+    loop_ponder_coef = float(getattr(cfg, "loop_ponder_coef", 0.0)) if (raw_model.self_loop_max > 1 or raw_model.macro_loops > 0) else 0.0
+    route_temp_start = float(getattr(cfg, "loop_route_temp", 1.0))
+    route_temp_min = float(getattr(cfg, "loop_route_temp_min", 0.25))
     window_start = time.time()
     window_tokens = 0
     train_model.train()
     for step in range(start_step + 1, total_steps + 1):
         _set_lr(optimizers, _lr_multiplier(step, total_steps, warmup_steps, min_ratio, cooldown_fraction))
+        if getattr(raw_model, "route_temp", None) is not None:
+            frac = min(1.0, max(0.0, (step - 1) / max(1, total_steps - 1)))
+            cur_temp = route_temp_start + (route_temp_min - route_temp_start) * frac
+            raw_model.route_temp.fill_(cur_temp)
         for opt in optimizers:
             opt.zero_grad(set_to_none=True)
         step_loss = 0.0
@@ -506,7 +526,8 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
                 try:
                     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                         logits, targets, main_loss, total_loss = _compute_pretrain_loss(
-                            train_model, xb, yb, eos_id, block_masks, use_mtp, mtp_weight
+                            train_model, xb, yb, eos_id, block_masks, use_mtp, mtp_weight,
+                            raw_model=raw_model, loop_ponder_coef=loop_ponder_coef,
                         )
                         loss = total_loss / grad_accum
                     loss.backward()
@@ -521,7 +542,8 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
                             opt.zero_grad(set_to_none=True)
                         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                             logits, targets, main_loss, total_loss = _compute_pretrain_loss(
-                                train_model, xb, yb, eos_id, None, use_mtp, mtp_weight
+                                train_model, xb, yb, eos_id, None, use_mtp, mtp_weight,
+                                raw_model=raw_model, loop_ponder_coef=loop_ponder_coef,
                             )
                             loss = total_loss / grad_accum
                         loss.backward()
@@ -571,6 +593,17 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
             val_loss, val_acc = evaluate(raw_model, cfg, tok, device)
             ppl = math.exp(min(val_loss, 20.0)) if math.isfinite(val_loss) else float("nan")
             print(f"[eval step {step}] loss {val_loss:.4f} | ppl {ppl:.2f} | acc {val_acc:.4f}")
+            if raw_model.macro_loops > 0 or raw_model.self_loop_max > 1:
+                diag = raw_model.loop_diagnostics()
+                parts = []
+                if "self_loop_gate_mean" in diag:
+                    parts.append(f"self_gate={diag['self_loop_gate_mean']:.3f}")
+                if "macro_passes" in diag:
+                    parts.append(f"temp={diag['route_temp']:.3f}")
+                    parts.append(f"macro_gates={diag['macro_gates']}")
+                    for idx, mp in enumerate(diag["macro_passes"]):
+                        parts.append(f"p{idx + 1}:L{mp['top_layer']}({mp['top_prob']:.2f},act={mp['expected_active_frac']:.2f})")
+                print(f"[loop step {step}] " + " | ".join(parts))
             if math.isfinite(val_loss):
                 metric_name = "val_loss"
                 latest_metric = val_loss

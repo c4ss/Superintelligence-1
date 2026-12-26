@@ -22,6 +22,14 @@ class Config:
     value_residual: bool = True
     gated_attention: bool = True
     attn_res_blocks: int = 5
+    self_loop_max: int = 1
+    self_loop_gate_init: float = -2.0
+    macro_loops: int = 0
+    loop_route_temp: float = 1.0
+    loop_route_temp_min: float = 0.25
+    loop_ponder_coef: float = 0.01
+    grad_checkpoint: bool = False
+    drive_dir: str | None = None
 
     dropout: float = 0.0
     weight_decay: float = 0.1

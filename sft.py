@@ -9,7 +9,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 from datasets import load_dataset
-from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
+from checkpoints import apply_arch_from_checkpoint, build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
 from data import Source, _as_text, stream_source
 from model import Model, _HAS_FLEX_ATTENTION, build_flex_masks
@@ -737,8 +737,8 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
     if checkpoint and os.path.exists(checkpoint):
         ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
         raw_state = ckpt["model"] if (isinstance(ckpt, dict) and "model" in ckpt) else ckpt
-        if isinstance(raw_state, dict) and not any(k.startswith("final_attn_res.") for k in _strip_compile_prefix(raw_state)):
-            sft_cfg.attn_res_blocks = 0
+        clean_state = _strip_compile_prefix(raw_state) if isinstance(raw_state, dict) else None
+        apply_arch_from_checkpoint(sft_cfg, ckpt, clean_state)
     raw_model = Model(sft_cfg).to(device)
     optimizer = build_adamw(raw_model, lr=cfg.sft_lr, weight_decay=0.0)
     start_step, tokens_seen = 0, 0

@@ -7,7 +7,7 @@ import shutil
 import time
 import torch
 
-from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
+from checkpoints import apply_arch_from_checkpoint, build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
 from export import _strip_compile_prefix
 from grpo import (
@@ -115,11 +115,7 @@ def train_grpo_r2(
     payload = torch.load(load_path, map_location=device, weights_only=False) if load_path and os.path.exists(load_path) else None
     if payload is not None:
         state = _strip_compile_prefix(payload["model"] if isinstance(payload, dict) and "model" in payload else payload)
-        ckpt_cfg = payload.get("config") if isinstance(payload, dict) else None
-        if isinstance(ckpt_cfg, dict) and ckpt_cfg.get("attn_res_blocks") is not None:
-            r2_cfg.attn_res_blocks = int(ckpt_cfg["attn_res_blocks"])
-        if not any(k.startswith("final_attn_res.") for k in state):
-            r2_cfg.attn_res_blocks = 0
+        apply_arch_from_checkpoint(r2_cfg, payload, state)
     else:
         state = None
 

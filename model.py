@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
 if TYPE_CHECKING:
     from config import Config
@@ -149,13 +150,15 @@ class Attention(nn.Module):
         v0: torch.Tensor | None = None,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         use_cache: bool = False,
+        capture_v0: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor, torch.Tensor] | None]:
         B, T, _ = x.shape
         q = self.q_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
-        if self.layer_idx == 0:
+        should_capture_v0 = (self.layer_idx == 0 and v0 is None) if capture_v0 is None else bool(capture_v0)
+        if should_capture_v0:
             v0 = v
         elif self.use_v_res and v0 is not None:
             lam = torch.sigmoid(self.v_lambda).to(dtype=v.dtype)
@@ -243,6 +246,8 @@ class Block(nn.Module):
         super().__init__()
         self.local = local
         self.use_attn_res = int(getattr(cfg, "attn_res_blocks", 0)) > 0
+        self.self_loop_max = max(1, int(getattr(cfg, "self_loop_max", 1)))
+        self.self_loop_gate_init = float(getattr(cfg, "self_loop_gate_init", -2.0))
         self.attn_norm = RMSNorm(cfg.d_model)
         self.attn = Attention(cfg, local=local, layer_idx=layer_idx)
         sandwich = bool(getattr(cfg, "sandwich_norm", False))
@@ -254,8 +259,19 @@ class Block(nn.Module):
         if self.use_attn_res:
             self.attn_res_a = BlockAttnRes(cfg.d_model)
             self.attn_res_m = BlockAttnRes(cfg.d_model)
+        if self.self_loop_max > 1:
+            self.loop_emb = nn.Embedding(self.self_loop_max, cfg.d_model)
+            self.self_loop_norm = RMSNorm(cfg.d_model)
+            self.self_loop_gate = nn.Linear(cfg.d_model, self.self_loop_max - 1, bias=True)
+            self._init_self_loop()
 
-    def forward(
+    def _init_self_loop(self) -> None:
+        if self.self_loop_max > 1:
+            nn.init.zeros_(self.loop_emb.weight)
+            nn.init.zeros_(self.self_loop_gate.weight)
+            nn.init.constant_(self.self_loop_gate.bias, self.self_loop_gate_init)
+
+    def _run_sublayers(
         self,
         x: torch.Tensor | None,
         rope: RoPE,
@@ -270,9 +286,14 @@ class Block(nn.Module):
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         use_cache: bool = False,
         blocks: list[torch.Tensor] | None = None,
+        step_emb: torch.Tensor | None = None,
+        delta_scale: torch.Tensor | None = None,
+        capture_v0: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor, torch.Tensor] | None]:
         if self.use_attn_res and blocks is not None:
             attn_in = self.attn_res_a(blocks, x)
+            if step_emb is not None:
+                attn_in = attn_in + step_emb.to(dtype=attn_in.dtype)
             attn_out, v0, present_kv = self.attn(
                 self.attn_norm(attn_in),
                 rope,
@@ -285,14 +306,24 @@ class Block(nn.Module):
                 v0=v0,
                 past_kv=past_kv,
                 use_cache=use_cache,
+                capture_v0=capture_v0,
             )
             delta_a = self.drop(self.post_attn_norm(attn_out))
+            if delta_scale is not None:
+                delta_a = delta_a * delta_scale.to(dtype=delta_a.dtype)
             partial = delta_a if x is None else (x + delta_a)
             mlp_in = self.attn_res_m(blocks, partial)
-            partial = partial + self.drop(self.post_mlp_norm(self.mlp(self.mlp_norm(mlp_in))))
+            if step_emb is not None:
+                mlp_in = mlp_in + step_emb.to(dtype=mlp_in.dtype)
+            delta_m = self.drop(self.post_mlp_norm(self.mlp(self.mlp_norm(mlp_in))))
+            if delta_scale is not None:
+                delta_m = delta_m * delta_scale.to(dtype=delta_m.dtype)
+            partial = partial + delta_m
             return partial, v0, present_kv
+
+        attn_in = x if step_emb is None else (x + step_emb.to(dtype=x.dtype))
         attn_out, v0, present_kv = self.attn(
-            self.attn_norm(x),
+            self.attn_norm(attn_in),
             rope,
             pos_offset=pos_offset,
             pos_ids=pos_ids,
@@ -303,10 +334,113 @@ class Block(nn.Module):
             v0=v0,
             past_kv=past_kv,
             use_cache=use_cache,
+            capture_v0=capture_v0,
         )
-        x = x + self.drop(self.post_attn_norm(attn_out))
-        x = x + self.drop(self.post_mlp_norm(self.mlp(self.mlp_norm(x))))
+        delta_a = self.drop(self.post_attn_norm(attn_out))
+        if delta_scale is not None:
+            delta_a = delta_a * delta_scale.to(dtype=delta_a.dtype)
+        x = x + delta_a
+        mlp_in = x if step_emb is None else (x + step_emb.to(dtype=x.dtype))
+        delta_m = self.drop(self.post_mlp_norm(self.mlp(self.mlp_norm(mlp_in))))
+        if delta_scale is not None:
+            delta_m = delta_m * delta_scale.to(dtype=delta_m.dtype)
+        x = x + delta_m
         return x, v0, present_kv
+
+    def forward(
+        self,
+        x: torch.Tensor | None,
+        rope: RoPE,
+        *,
+        pos_offset: int = 0,
+        pos_ids: torch.Tensor | None = None,
+        global_mask: torch.Tensor | None = None,
+        local_mask: torch.Tensor | None = None,
+        key_padding_mask: torch.Tensor | None = None,
+        block_mask=None,
+        v0: torch.Tensor | None = None,
+        past_kv=None,
+        use_cache: bool = False,
+        blocks: list[torch.Tensor] | None = None,
+        delta_scale: torch.Tensor | None = None,
+        capture_v0: bool | None = None,
+        return_aux: bool = False,
+    ):
+        if self.self_loop_max <= 1:
+            out, v0, present_kv = self._run_sublayers(
+                x,
+                rope,
+                pos_offset=pos_offset,
+                pos_ids=pos_ids,
+                global_mask=global_mask,
+                local_mask=local_mask,
+                key_padding_mask=key_padding_mask,
+                block_mask=block_mask,
+                v0=v0,
+                past_kv=past_kv,
+                use_cache=use_cache,
+                blocks=blocks,
+                delta_scale=delta_scale,
+                capture_v0=capture_v0,
+            )
+            if return_aux:
+                return out, v0, present_kv, None
+            return out, v0, present_kv
+
+        past_list = past_kv if isinstance(past_kv, (list, tuple)) and len(past_kv) == self.self_loop_max and (len(past_kv) == 0 or not isinstance(past_kv[0], torch.Tensor)) else None
+        present_kvs = [] if use_cache else None
+        state, v0, kv0 = self._run_sublayers(
+            x,
+            rope,
+            pos_offset=pos_offset,
+            pos_ids=pos_ids,
+            global_mask=global_mask,
+            local_mask=local_mask,
+            key_padding_mask=key_padding_mask,
+            block_mask=block_mask,
+            v0=v0,
+            past_kv=past_list[0] if past_list is not None else None,
+            use_cache=use_cache,
+            blocks=blocks,
+            step_emb=self.loop_emb.weight[0].view(1, 1, -1),
+            delta_scale=delta_scale,
+            capture_v0=capture_v0,
+        )
+        if use_cache:
+            present_kvs.append(kv0)
+
+        gate_aux = None
+        for r in range(1, self.self_loop_max):
+            gate_in = self.attn_res_a(blocks, state) if (self.use_attn_res and blocks is not None) else state
+            g = torch.sigmoid(self.self_loop_gate(self.self_loop_norm(gate_in))[..., r - 1 : r])
+            scale_r = g if delta_scale is None else (delta_scale * g.to(dtype=delta_scale.dtype))
+            state, v0, kvr = self._run_sublayers(
+                state,
+                rope,
+                pos_offset=pos_offset,
+                pos_ids=pos_ids,
+                global_mask=global_mask,
+                local_mask=local_mask,
+                key_padding_mask=key_padding_mask,
+                block_mask=block_mask,
+                v0=v0,
+                past_kv=past_list[r] if past_list is not None else None,
+                use_cache=use_cache,
+                blocks=blocks,
+                step_emb=self.loop_emb.weight[r].view(1, 1, -1),
+                delta_scale=scale_r,
+                capture_v0=False,
+            )
+            if use_cache:
+                present_kvs.append(kvr)
+            g_mean = g.float().mean()
+            gate_aux = g_mean if gate_aux is None else (gate_aux + g_mean)
+
+        if gate_aux is not None:
+            gate_aux = gate_aux / float(self.self_loop_max - 1)
+        if return_aux:
+            return state, v0, present_kvs, gate_aux
+        return state, v0, present_kvs
 
 
 class Model(nn.Module):
@@ -338,12 +472,31 @@ class Model(nn.Module):
         ])
         self.attn_res_blocks = max(0, int(getattr(cfg, "attn_res_blocks", 0)))
         self.final_attn_res = BlockAttnRes(cfg.d_model) if self.attn_res_blocks > 0 else None
+        self.self_loop_max = max(1, int(getattr(cfg, "self_loop_max", 1)))
+        self.macro_loops = max(0, int(getattr(cfg, "macro_loops", 0)))
+        if self.macro_loops > 0:
+            self.jump_bias = nn.Parameter(torch.zeros(self.macro_loops, cfg.n_layers))
+            self.route_norm = RMSNorm(cfg.d_model)
+            self.route_proj = nn.ModuleList([nn.Linear(cfg.d_model, cfg.n_layers, bias=False) for _ in range(self.macro_loops)])
+            self.macro_pass_emb = nn.Embedding(self.macro_loops, cfg.d_model)
+            gate_init = float(getattr(cfg, "self_loop_gate_init", -2.0))
+            self.macro_gate = nn.Parameter(torch.full((self.macro_loops,), gate_init))
+            self.register_buffer(
+                "route_temp",
+                torch.tensor(float(getattr(cfg, "loop_route_temp", 1.0)), dtype=torch.float32),
+                persistent=True,
+            )
         self.norm = RMSNorm(cfg.d_model)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
+        self.last_aux_loss: torch.Tensor | None = None
 
         self._init_weights()
         if cfg.tie_embeddings:
             self.lm_head.weight = self.tok_emb.weight
+
+    @property
+    def num_kv_slots(self) -> int:
+        return (1 + self.macro_loops) * len(self.layers) * self.self_loop_max
 
     def _init_weights(self):
         for module in self.modules():
@@ -353,6 +506,120 @@ class Model(nn.Module):
         for name, param in self.named_parameters():
             if name.endswith(("o_proj.weight", "down_proj.weight")):
                 nn.init.normal_(param, mean=0.0, std=residual_std)
+        for layer in self.layers:
+            layer._init_self_loop()
+        if self.macro_loops > 0:
+            nn.init.zeros_(self.jump_bias)
+            for proj in self.route_proj:
+                nn.init.zeros_(proj.weight)
+            nn.init.zeros_(self.macro_pass_emb.weight)
+            nn.init.constant_(self.macro_gate, float(getattr(self.cfg, "self_loop_gate_init", -2.0)))
+
+    def _call_layer(
+        self,
+        layer: Block,
+        x: torch.Tensor | None,
+        rope: RoPE,
+        *,
+        pos_offset: int,
+        pos_ids: torch.Tensor | None,
+        global_mask: torch.Tensor | None,
+        local_mask: torch.Tensor | None,
+        key_padding_mask: torch.Tensor | None,
+        block_mask,
+        v0: torch.Tensor | None,
+        layer_past,
+        use_cache: bool,
+        blocks: list[torch.Tensor] | None,
+        delta_scale: torch.Tensor | None,
+        capture_v0: bool | None,
+        need_aux: bool,
+    ):
+        use_ckpt = self.training and not use_cache and bool(getattr(self.cfg, "grad_checkpoint", False))
+        if use_ckpt:
+            blk_tuple = tuple(blocks) if blocks is not None else ()
+            n_blk = len(blk_tuple)
+            def _ckpt_fn(x_in, v0_in, ds_in, *blk_args):
+                blk_list = list(blk_args) if n_blk > 0 else None
+                out_c, v0_c, _, aux_c = layer(
+                    x_in,
+                    rope,
+                    pos_offset=pos_offset,
+                    pos_ids=pos_ids,
+                    global_mask=global_mask,
+                    local_mask=local_mask,
+                    key_padding_mask=key_padding_mask,
+                    block_mask=block_mask,
+                    v0=v0_in,
+                    past_kv=None,
+                    use_cache=False,
+                    blocks=blk_list,
+                    delta_scale=ds_in,
+                    capture_v0=capture_v0,
+                    return_aux=True,
+                )
+                return out_c, v0_c, aux_c
+            out_t, v0_t, aux_t = _grad_checkpoint(_ckpt_fn, x, v0, delta_scale, *blk_tuple, use_reentrant=False)
+            return out_t, v0_t, None, (aux_t if need_aux else None)
+        return layer(
+            x,
+            rope,
+            pos_offset=pos_offset,
+            pos_ids=pos_ids,
+            global_mask=global_mask,
+            local_mask=local_mask,
+            key_padding_mask=key_padding_mask,
+            block_mask=block_mask,
+            v0=v0,
+            past_kv=layer_past,
+            use_cache=use_cache,
+            blocks=blocks,
+            delta_scale=delta_scale,
+            capture_v0=capture_v0,
+            return_aux=True,
+        )
+
+    def _slice_past_kv(self, past_key_values, pass_idx: int, layer_idx: int):
+        if past_key_values is None:
+            return None
+        base = ((pass_idx * len(self.layers)) + layer_idx) * self.self_loop_max
+        if self.self_loop_max == 1:
+            return past_key_values[base]
+        return past_key_values[base : base + self.self_loop_max]
+
+    def _append_kv(self, present_key_values: list, present_kv) -> None:
+        if self.self_loop_max == 1:
+            present_key_values.append(present_kv)
+        else:
+            present_key_values.extend(present_kv)
+
+    @torch.no_grad()
+    def loop_diagnostics(self) -> dict:
+        info: dict = {
+            "self_loop_max": self.self_loop_max,
+            "macro_loops": self.macro_loops,
+        }
+        if self.self_loop_max > 1:
+            biases = [float(torch.sigmoid(layer.self_loop_gate.bias.float()).mean().item()) for layer in self.layers]
+            info["self_loop_gate_mean"] = sum(biases) / len(biases)
+            info["self_loop_gate_per_layer"] = [round(b, 4) for b in biases]
+        if self.macro_loops > 0:
+            tau = float(self.route_temp.clamp(min=1e-3).item())
+            info["route_temp"] = tau
+            info["macro_gates"] = [round(float(torch.sigmoid(g.float()).item()), 4) for g in self.macro_gate]
+            passes = []
+            for t in range(self.macro_loops):
+                p = F.softmax(self.jump_bias[t].float() / tau, dim=-1)
+                c = p.cumsum(dim=-1)
+                top_idx = int(p.argmax().item())
+                passes.append({
+                    "top_layer": top_idx,
+                    "top_prob": round(float(p[top_idx].item()), 4),
+                    "expected_active_frac": round(float(c.mean().item()), 4),
+                    "jump_probs": [round(float(v), 4) for v in p.tolist()],
+                })
+            info["macro_passes"] = passes
+        return info
 
     def forward(
         self,
@@ -418,15 +685,20 @@ class Model(nn.Module):
 
         v0 = None
         present_key_values = [] if use_cache else None
+        aux_terms: list[torch.Tensor] = []
+        need_aux = self.self_loop_max > 1 or self.macro_loops > 0
+        blocks: list[torch.Tensor] | None = None
+        partial: torch.Tensor | None = None
         if self.attn_res_blocks > 0:
             block_size = max(1, math.ceil(self.cfg.n_layers / self.attn_res_blocks))
             blocks = [x]
             partial = None
             for i, layer in enumerate(self.layers):
                 rope = self.rope_local if layer.local else self.rope_global
-                layer_past = past_key_values[i] if past_key_values is not None else None
+                layer_past = self._slice_past_kv(past_key_values, 0, i)
                 layer_bm = local_bm if layer.local else global_bm
-                partial, v0, present_kv = layer(
+                partial, v0, present_kv, aux_i = self._call_layer(
+                    layer,
                     partial,
                     rope,
                     pos_offset=pos_offset,
@@ -436,23 +708,30 @@ class Model(nn.Module):
                     key_padding_mask=key_padding_mask,
                     block_mask=layer_bm,
                     v0=v0,
-                    past_kv=layer_past,
+                    layer_past=layer_past,
                     use_cache=use_cache,
                     blocks=blocks,
+                    delta_scale=None,
+                    capture_v0=(i == 0),
+                    need_aux=need_aux,
                 )
+                if aux_i is not None:
+                    aux_terms.append(aux_i)
                 if use_cache:
-                    present_key_values.append(present_kv)
+                    self._append_kv(present_key_values, present_kv)
                 if (i + 1) % block_size == 0 and (i + 1) < self.cfg.n_layers:
                     blocks.append(partial)
                     partial = None
-            x = self.final_attn_res(blocks, partial)
+            h_cur = self.final_attn_res(blocks, partial)
         else:
+            h_cur = x
             for i, layer in enumerate(self.layers):
                 rope = self.rope_local if layer.local else self.rope_global
-                layer_past = past_key_values[i] if past_key_values is not None else None
+                layer_past = self._slice_past_kv(past_key_values, 0, i)
                 layer_bm = local_bm if layer.local else global_bm
-                x, v0, present_kv = layer(
-                    x,
+                h_cur, v0, present_kv, aux_i = self._call_layer(
+                    layer,
+                    h_cur,
                     rope,
                     pos_offset=pos_offset,
                     pos_ids=pos_ids,
@@ -461,11 +740,65 @@ class Model(nn.Module):
                     key_padding_mask=key_padding_mask,
                     block_mask=layer_bm,
                     v0=v0,
-                    past_kv=layer_past,
+                    layer_past=layer_past,
                     use_cache=use_cache,
+                    blocks=None,
+                    delta_scale=None,
+                    capture_v0=(i == 0),
+                    need_aux=need_aux,
                 )
+                if aux_i is not None:
+                    aux_terms.append(aux_i)
                 if use_cache:
-                    present_key_values.append(present_kv)
+                    self._append_kv(present_key_values, present_kv)
+
+        if self.macro_loops > 0:
+            loop_blocks = (blocks + [h_cur]) if self.attn_res_blocks > 0 else None
+            tau = self.route_temp.clamp(min=1e-3)
+            for t in range(self.macro_loops):
+                route_logits = self.jump_bias[t].view(1, 1, -1) + self.route_proj[t](self.route_norm(h_cur))
+                probs = F.softmax(route_logits.float() / tau, dim=-1).to(dtype=h_cur.dtype)
+                cum_active = probs.cumsum(dim=-1)
+                aux_terms.append(cum_active.float().mean())
+                pass_scale = torch.sigmoid(self.macro_gate[t]).to(dtype=h_cur.dtype)
+                h_loop = h_cur + self.macro_pass_emb.weight[t].view(1, 1, -1).to(dtype=h_cur.dtype)
+                loop_state = torch.zeros_like(h_loop)
+                for j, layer in enumerate(self.layers):
+                    rope = self.rope_local if layer.local else self.rope_global
+                    layer_past = self._slice_past_kv(past_key_values, t + 1, j)
+                    layer_bm = local_bm if layer.local else global_bm
+                    p_j = probs[..., j : j + 1]
+                    c_j = cum_active[..., j : j + 1]
+                    entry_state = (1.0 - p_j) * loop_state + p_j * h_loop
+                    delta_scale_j = c_j * pass_scale
+                    loop_state, v0, present_kv, aux_j = self._call_layer(
+                        layer,
+                        entry_state,
+                        rope,
+                        pos_offset=pos_offset,
+                        pos_ids=pos_ids,
+                        global_mask=global_mask,
+                        local_mask=local_mask,
+                        key_padding_mask=key_padding_mask,
+                        block_mask=layer_bm,
+                        v0=v0,
+                        layer_past=layer_past,
+                        use_cache=use_cache,
+                        blocks=loop_blocks,
+                        delta_scale=delta_scale_j,
+                        capture_v0=False,
+                        need_aux=need_aux,
+                    )
+                    if aux_j is not None:
+                        aux_terms.append(aux_j)
+                    if use_cache:
+                        self._append_kv(present_key_values, present_kv)
+                h_cur = self.final_attn_res(loop_blocks, loop_state) if self.attn_res_blocks > 0 else loop_state
+                if self.attn_res_blocks > 0 and t + 1 < self.macro_loops:
+                    loop_blocks = loop_blocks + [h_cur]
+
+        self.last_aux_loss = (torch.stack(aux_terms).mean() if aux_terms else None)
+        x = h_cur
 
         logits = self.lm_head(self.norm(x))
         cap = self.cfg.logit_softcap
