@@ -43,11 +43,24 @@ def is_ampere_or_newer(device: torch.device) -> bool:
         return False
 
 
+def has_native_bf16(device: torch.device) -> bool:
+    if device.type == "xla":
+        return True
+    if device.type != "cuda":
+        return False
+    if not is_ampere_or_newer(device):
+        return False
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch.cuda.is_bf16_supported())
+
+
 def amp_dtype(device: torch.device) -> tuple[torch.dtype, bool]:
     if device.type == "xla":
         return torch.bfloat16, True
     if device.type == "cuda":
-        if torch.cuda.is_bf16_supported():
+        if has_native_bf16(device):
             return torch.bfloat16, True
         return torch.float16, True
     return torch.float32, False
@@ -61,7 +74,7 @@ def amp_context(device: torch.device):
 
 
 def needs_grad_scaler(device: torch.device) -> bool:
-    return device.type == "cuda" and not torch.cuda.is_bf16_supported()
+    return device.type == "cuda" and not has_native_bf16(device)
 
 
 def make_grad_scaler(device: torch.device):
@@ -78,7 +91,7 @@ def resolve_hf_dtype(device: torch.device, requested: str = "auto") -> str:
     if device.type == "xla":
         return "bfloat16"
     if device.type == "cuda":
-        return "bfloat16" if torch.cuda.is_bf16_supported() else "float16"
+        return "bfloat16" if has_native_bf16(device) else "float16"
     return "float32"
 
 

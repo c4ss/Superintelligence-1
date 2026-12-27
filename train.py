@@ -13,6 +13,7 @@ from checkpoints import build_payload, read_status, save_payload, save_status, s
 from data import build_eval_loader, build_loader, dropped_sources
 from device_utils import (
     amp_context,
+    has_native_bf16,
     is_ampere_or_newer,
     is_xla_device,
     make_grad_scaler,
@@ -89,7 +90,7 @@ def _orthogonalize(G: torch.Tensor, steps: int = 5, ortho: str = "polar_switch")
         return X.to(G.dtype)
     polar_express = ortho == "polar_express"
     scale = (norm * 1.01 + 1e-7) if polar_express else (norm + 1e-7)
-    use_bf16_ortho = (G.device.type == "xla") or (G.is_cuda and torch.cuda.is_bf16_supported())
+    use_bf16_ortho = has_native_bf16(G.device)
     X = (X / scale).to(torch.bfloat16 if use_bf16_ortho else torch.float32)
     transposed = X.size(0) > X.size(1)
     if transposed:
