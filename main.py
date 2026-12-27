@@ -57,11 +57,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Looping architecture flags
     p.add_argument("--self-loop-max", type=int, default=None, help="Max self-iterations per layer (1=baseline)")
-    p.add_argument("--self-loop-gate-init", type=float, default=None, help="Initial gate bias for refinement passes")
-    p.add_argument("--macro-loops", type=int, default=None, help="Number of learned jump-back macro loops (0=baseline)")
-    p.add_argument("--loop-route-temp", type=float, default=None, help="Initial softmax routing temperature")
-    p.add_argument("--loop-route-temp-min", type=float, default=None, help="Final annealed routing temperature")
-    p.add_argument("--loop-ponder-coef", type=float, default=None, help="Auxiliary FLOP/depth ponder penalty weight")
+    p.add_argument("--self-loop-gate-init", type=float, default=None, help="Initial tanh gate bias for self-loop refinement passes (0.0=exact identity)")
+    p.add_argument("--macro-loops", type=int, default=None, help="Number of core macro loop passes (0=baseline)")
+    p.add_argument("--macro-loop-mode", type=str, choices=("fixed", "routed"), default=None, help="Macro loop mode: fixed-core or sequence-consistent routed")
+    p.add_argument("--macro-loop-start", type=int, default=None, help="Inclusive start layer of recurrent core")
+    p.add_argument("--macro-loop-end", type=int, default=None, help="Exclusive end layer of recurrent core (-1=n_layers)")
+    p.add_argument("--loop-route-temp", type=float, default=None, help="Initial softmax routing temperature (routed mode)")
+    p.add_argument("--loop-route-temp-min", type=float, default=None, help="Final annealed routing temperature (routed mode)")
+    p.add_argument("--loop-ponder-coef", type=float, default=None, help="Auxiliary FLOP/depth ponder penalty weight (0.0=disabled)")
 
     # Post-training step overrides
     p.add_argument("--sft-steps", type=int, default=None)
@@ -100,6 +103,9 @@ def _apply_args(cfg: Config, args: argparse.Namespace) -> Config:
         "self_loop_max",
         "self_loop_gate_init",
         "macro_loops",
+        "macro_loop_mode",
+        "macro_loop_start",
+        "macro_loop_end",
         "loop_route_temp",
         "loop_route_temp_min",
         "loop_ponder_coef",
@@ -144,7 +150,15 @@ def main(argv: list[str] | None = None):
     n_params = _param_count(cfg)
 
     if is_main:
-        loop_tag = f"self={cfg.self_loop_max}, macro={cfg.macro_loops}" if (cfg.self_loop_max > 1 or cfg.macro_loops > 0) else "baseline"
+        if cfg.self_loop_max > 1 or cfg.macro_loops > 0:
+            loop_parts = []
+            if cfg.self_loop_max > 1:
+                loop_parts.append(f"self={cfg.self_loop_max}")
+            if cfg.macro_loops > 0:
+                loop_parts.append(f"macro={cfg.macro_loops}({cfg.macro_loop_mode},{cfg.macro_loop_start}:{cfg.macro_loop_end})")
+            loop_tag = ",".join(loop_parts)
+        else:
+            loop_tag = "baseline"
         print(
             f"Initialized: {(time.time() - start) * 1000:.2f} ms | device: {device} ({precision_label}) | world: {world} | "
             f"params: {n_params / 1e6:.2f}M | seed: {cfg.seed} | arch: {loop_tag} | stages: {','.join(stages)}"

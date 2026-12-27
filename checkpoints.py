@@ -12,6 +12,9 @@ ARCH_FIELDS = (
     "self_loop_max",
     "self_loop_gate_init",
     "macro_loops",
+    "macro_loop_mode",
+    "macro_loop_start",
+    "macro_loop_end",
     "loop_route_temp",
     "loop_route_temp_min",
     "loop_ponder_coef",
@@ -97,8 +100,10 @@ def apply_arch_from_checkpoint(cfg, payload, clean_state: dict[str, torch.Tensor
             cfg.attn_res_blocks = 0
         if not any(".self_loop_gate." in k for k in clean_state):
             cfg.self_loop_max = 1
-        if "jump_bias" not in clean_state:
+        if "macro_gate" not in clean_state:
             cfg.macro_loops = 0
+        elif "jump_bias" not in clean_state:
+            cfg.macro_loop_mode = "fixed"
     return cfg
 
 

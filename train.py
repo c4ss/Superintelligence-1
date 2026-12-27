@@ -627,11 +627,13 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
             if raw_model.macro_loops > 0 or raw_model.self_loop_max > 1:
                 diag = raw_model.loop_diagnostics()
                 parts = []
-                if "self_loop_gate_mean" in diag:
-                    parts.append(f"self_gate={diag['self_loop_gate_mean']:.3f}")
+                if "self_loop_gate_abs_mean" in diag:
+                    parts.append(f"self_gate|abs|={diag['self_loop_gate_abs_mean']:.3f}")
+                if "macro_gates" in diag:
+                    parts.append(f"mode={diag['macro_loop_mode']}{diag['core_range']}")
+                    parts.append(f"macro_gates={diag['macro_gates']}")
                 if "macro_passes" in diag:
                     parts.append(f"temp={diag['route_temp']:.3f}")
-                    parts.append(f"macro_gates={diag['macro_gates']}")
                     for idx, mp in enumerate(diag["macro_passes"]):
                         parts.append(f"p{idx + 1}:L{mp['top_layer']}({mp['top_prob']:.2f},act={mp['expected_active_frac']:.2f})")
                 print(f"[loop step {step}] " + " | ".join(parts))

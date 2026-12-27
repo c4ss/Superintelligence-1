@@ -23,11 +23,14 @@ class Config:
     gated_attention: bool = True
     attn_res_blocks: int = 5
     self_loop_max: int = 1
-    self_loop_gate_init: float = -2.0
+    self_loop_gate_init: float = 0.0
     macro_loops: int = 0
+    macro_loop_mode: str = "fixed"
+    macro_loop_start: int = 0
+    macro_loop_end: int = -1
     loop_route_temp: float = 1.0
     loop_route_temp_min: float = 0.25
-    loop_ponder_coef: float = 0.01
+    loop_ponder_coef: float = 0.0
     grad_checkpoint: bool = False
     drive_dir: str | None = None
 

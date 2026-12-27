@@ -34,11 +34,14 @@ class ReasoningLMConfig(PretrainedConfig):
         gated_attention=True,
         attn_res_blocks=5,
         self_loop_max=1,
-        self_loop_gate_init=-2.0,
+        self_loop_gate_init=0.0,
         macro_loops=0,
+        macro_loop_mode="fixed",
+        macro_loop_start=0,
+        macro_loop_end=-1,
         loop_route_temp=1.0,
         loop_route_temp_min=0.25,
-        loop_ponder_coef=0.01,
+        loop_ponder_coef=0.0,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -62,6 +65,9 @@ class ReasoningLMConfig(PretrainedConfig):
         self.self_loop_max = self_loop_max
         self.self_loop_gate_init = self_loop_gate_init
         self.macro_loops = macro_loops
+        self.macro_loop_mode = macro_loop_mode
+        self.macro_loop_start = macro_loop_start
+        self.macro_loop_end = macro_loop_end
         self.loop_route_temp = loop_route_temp
         self.loop_route_temp_min = loop_route_temp_min
         self.loop_ponder_coef = loop_ponder_coef
@@ -94,11 +100,14 @@ class ReasoningLMForCausalLM(PreTrainedModel, GenerationMixin):
             gated_attention=bool(getattr(config, "gated_attention", False)),
             attn_res_blocks=int(getattr(config, "attn_res_blocks", 0)),
             self_loop_max=int(getattr(config, "self_loop_max", 1)),
-            self_loop_gate_init=float(getattr(config, "self_loop_gate_init", -2.0)),
+            self_loop_gate_init=float(getattr(config, "self_loop_gate_init", 0.0)),
             macro_loops=int(getattr(config, "macro_loops", 0)),
+            macro_loop_mode=str(getattr(config, "macro_loop_mode", "fixed")),
+            macro_loop_start=int(getattr(config, "macro_loop_start", 0)),
+            macro_loop_end=int(getattr(config, "macro_loop_end", -1)),
             loop_route_temp=float(getattr(config, "loop_route_temp", 1.0)),
             loop_route_temp_min=float(getattr(config, "loop_route_temp_min", 0.25)),
-            loop_ponder_coef=float(getattr(config, "loop_ponder_coef", 0.01)),
+            loop_ponder_coef=float(getattr(config, "loop_ponder_coef", 0.0)),
             grad_checkpoint=False,
             dropout=0.0,
         )
@@ -221,8 +230,10 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
         merged["attn_res_blocks"] = 0
     if not any(".self_loop_gate." in k for k in clean_state):
         merged["self_loop_max"] = 1
-    if "jump_bias" not in clean_state:
+    if "macro_gate" not in clean_state:
         merged["macro_loops"] = 0
+    elif "jump_bias" not in clean_state:
+        merged["macro_loop_mode"] = "fixed"
     tie_emb = bool(merged["tie_embeddings"])
     os.makedirs(output_dir, exist_ok=True)
     hf_state = to_hf_state_dict(state, tie_embeddings=tie_emb)
@@ -282,6 +293,9 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
         "self_loop_max": int(merged["self_loop_max"]),
         "self_loop_gate_init": float(merged["self_loop_gate_init"]),
         "macro_loops": int(merged["macro_loops"]),
+        "macro_loop_mode": str(merged["macro_loop_mode"]),
+        "macro_loop_start": int(merged["macro_loop_start"]),
+        "macro_loop_end": int(merged["macro_loop_end"]),
         "loop_route_temp": float(merged["loop_route_temp"]),
         "loop_route_temp_min": float(merged["loop_route_temp_min"]),
         "loop_ponder_coef": float(merged["loop_ponder_coef"]),
