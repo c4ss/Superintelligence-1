@@ -230,8 +230,13 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
         merged["attn_res_blocks"] = 0
     if not any(".self_loop_gate." in k for k in clean_state):
         merged["self_loop_max"] = 1
-    if "macro_gate" not in clean_state:
+    has_macro = ("macro_gate" in clean_state) or ("macro_pass_emb.weight" in clean_state)
+    if not has_macro:
         merged["macro_loops"] = 0
+    elif "macro_adapter.weight" in clean_state:
+        merged["macro_loop_mode"] = "recurrent"
+        if merged["macro_loops"] <= 0 and "macro_pass_emb.weight" in clean_state:
+            merged["macro_loops"] = int(clean_state["macro_pass_emb.weight"].shape[0])
     elif "jump_bias" not in clean_state:
         merged["macro_loop_mode"] = "fixed"
     tie_emb = bool(merged["tie_embeddings"])

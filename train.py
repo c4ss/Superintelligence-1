@@ -630,9 +630,13 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
                 parts = []
                 if "self_loop_gate_abs_mean" in diag:
                     parts.append(f"self_gate|abs|={diag['self_loop_gate_abs_mean']:.3f}")
-                if "macro_gates" in diag:
+                if diag.get("macro_loops", 0) > 0:
                     parts.append(f"mode={diag['macro_loop_mode']}{diag['core_range']}")
-                    parts.append(f"macro_gates={diag['macro_gates']}")
+                    if "macro_gates" in diag:
+                        parts.append(f"macro_gates={diag['macro_gates']}")
+                    elif "adapter_state_norm" in diag:
+                        parts.append(f"adapt(s={diag['adapter_state_norm']:.3f},e={diag['adapter_prelude_norm']:.3f})")
+                        parts.append(f"pass_emb={diag['pass_emb_norms']}")
                 if "macro_passes" in diag:
                     parts.append(f"temp={diag['route_temp']:.3f}")
                     for idx, mp in enumerate(diag["macro_passes"]):

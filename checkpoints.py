@@ -100,8 +100,13 @@ def apply_arch_from_checkpoint(cfg, payload, clean_state: dict[str, torch.Tensor
             cfg.attn_res_blocks = 0
         if not any(".self_loop_gate." in k for k in clean_state):
             cfg.self_loop_max = 1
-        if "macro_gate" not in clean_state:
+        has_macro = ("macro_gate" in clean_state) or ("macro_pass_emb.weight" in clean_state)
+        if not has_macro:
             cfg.macro_loops = 0
+        elif "macro_adapter.weight" in clean_state:
+            cfg.macro_loop_mode = "recurrent"
+            if cfg.macro_loops <= 0 and "macro_pass_emb.weight" in clean_state:
+                cfg.macro_loops = int(clean_state["macro_pass_emb.weight"].shape[0])
         elif "jump_bias" not in clean_state:
             cfg.macro_loop_mode = "fixed"
     return cfg
