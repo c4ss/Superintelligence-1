@@ -476,6 +476,15 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
         return raw_model
     train_model = raw_model
     use_compile = (device.type == "cuda") and getattr(cfg, "compile_model", True)
+    if use_compile and getattr(cfg, "grad_checkpoint", False) and raw_model.macro_loops > 0:
+        try:
+            import torch._inductor.config as _inductor_cfg
+            _inductor_cfg.allow_buffer_reuse = False
+            _inductor_cfg.inplace_buffers = False
+            if is_main:
+                print("[train] inductor allow_buffer_reuse/inplace_buffers disabled for checkpointed macro_loops")
+        except Exception:
+            pass
     if use_compile:
         try:
             train_model = torch.compile(raw_model)
@@ -508,6 +517,7 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
     route_temp_min = float(getattr(cfg, "loop_route_temp_min", 0.25))
     window_start = time.time()
     window_tokens = 0
+    parity_checked = not (is_main and use_compile)
     train_model.train()
     for step in range(start_step + 1, total_steps + 1):
         _set_lr(optimizers, _lr_multiplier(step, total_steps, warmup_steps, min_ratio, cooldown_fraction))
@@ -570,6 +580,31 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
                         scaler.scale(loss).backward()
                     else:
                         raise
+            if not parity_checked and use_compile:
+                parity_checked = True
+                was_training = raw_model.training
+                try:
+                    raw_model.eval()
+                    with torch.no_grad(), amp_context(device):
+                        eager_logits = raw_model(xb[:1], eos_token_id=eos_id)
+                finally:
+                    raw_model.train(was_training)
+                comp_f = logits[:1].detach().float()
+                eager_f = eager_logits.detach().float()
+                max_diff = float((comp_f - eager_f).abs().max().item())
+                comp_loss = float(F.cross_entropy(comp_f.view(-1, comp_f.size(-1)), targets[:1].view(-1), ignore_index=-100).item())
+                eager_loss = float(F.cross_entropy(eager_f.view(-1, eager_f.size(-1)), targets[:1].view(-1), ignore_index=-100).item())
+                loss_diff = abs(comp_loss - eager_loss)
+                print(
+                    f"[train] compile parity check: max_diff={max_diff:.4f} | "
+                    f"comp_loss={comp_loss:.4f} | eager_loss={eager_loss:.4f} | loss_diff={loss_diff:.4f}",
+                    flush=True,
+                )
+                if (not math.isfinite(max_diff)) or (not math.isfinite(loss_diff)) or loss_diff > 0.25:
+                    raise RuntimeError(
+                        f"Compiled vs eager parity mismatch (loss_diff={loss_diff:.4f}, max_diff={max_diff:.4f}). "
+                        "Re-run with --no-compile or inspect diag_parity.py."
+                    )
             with torch.no_grad():
                 mask = targets != -100
                 step_loss_t = step_loss_t + main_loss.detach().float()

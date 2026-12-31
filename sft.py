@@ -787,6 +787,15 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
         return raw_model
     loader = iter(_sft_batches(cfg, tok, seed_offset=start_step + rank * 100_003))
     use_compile = bool(getattr(cfg, "compile_model", True)) and device.type == "cuda"
+    if use_compile and getattr(cfg, "grad_checkpoint", False) and raw_model.macro_loops > 0:
+        try:
+            import torch._inductor.config as _inductor_cfg
+            _inductor_cfg.allow_buffer_reuse = False
+            _inductor_cfg.inplace_buffers = False
+            if is_main:
+                print("[sft] inductor allow_buffer_reuse/inplace_buffers disabled for checkpointed macro_loops")
+        except Exception:
+            pass
     train_model = raw_model
     if use_compile:
         try:
@@ -803,10 +812,11 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
     flex_cache: dict[int, tuple | None] = {}
     if device.type == "cuda":
         torch.cuda.empty_cache()
+    parity_checked = not (is_main and use_compile)
     train_model.train()
     start = time.time()
 
-    def _run_sft_micro(m, xb_in: torch.Tensor, yb_in: torch.Tensor, b_masks, accum_steps: int, sync_final: bool) -> tuple[float, int, int]:
+    def _run_sft_micro(m, xb_in: torch.Tensor, yb_in: torch.Tensor, b_masks, accum_steps: int, sync_final: bool, sample_out: dict | None = None) -> tuple[float, int, int]:
         chunk_size = xb_in.shape[0]
         if b_masks is None and cfg.sliding_window > 0 and xb_in.shape[1] > cfg.sliding_window and chunk_size > 4:
             chunk_size = 4
@@ -824,6 +834,8 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                     )
                     loss = raw_loss / accum_steps
                 scaler.scale(loss).backward()
+            if sample_out is not None:
+                sample_out["logits"] = logits[:1].detach().float()
             with torch.no_grad():
                 mask = shift_labels != -100
                 loss_val = raw_loss.item()
@@ -895,8 +907,9 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                 if use_flex:
                     block_masks = flex_cache.get(seq_len)
             sync_final = (not is_ddp) or (micro_idx == grad_accum - 1)
+            sample_out = {} if (is_main and not parity_checked and use_compile) else None
             try:
-                m_loss, m_correct, m_tokens = _run_sft_micro(train_model, xb, yb, block_masks, grad_accum, sync_final)
+                m_loss, m_correct, m_tokens = _run_sft_micro(train_model, xb, yb, block_masks, grad_accum, sync_final, sample_out=sample_out)
             except Exception as exc:
                 if use_compile:
                     if is_main:
@@ -911,6 +924,33 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                     m_loss, m_correct, m_tokens = _run_sft_micro(train_model, xb, yb, None, grad_accum, sync_final)
                 else:
                     raise
+            if not parity_checked and use_compile and sample_out and "logits" in sample_out:
+                shift_labels_0 = yb[:1, 1:]
+                if (shift_labels_0 != -100).any():
+                    parity_checked = True
+                    was_training = raw_model.training
+                    try:
+                        raw_model.eval()
+                        with torch.no_grad(), amp_context(device):
+                            eager_logits = raw_model(xb[:1])
+                    finally:
+                        raw_model.train(was_training)
+                    comp_f = sample_out["logits"][:, :-1, :]
+                    eager_f = eager_logits[:, :-1, :].detach().float()
+                    max_diff = float((comp_f - eager_f).abs().max().item())
+                    comp_loss = float(F.cross_entropy(comp_f.reshape(-1, comp_f.size(-1)), shift_labels_0.reshape(-1), ignore_index=-100).item())
+                    eager_loss = float(F.cross_entropy(eager_f.reshape(-1, eager_f.size(-1)), shift_labels_0.reshape(-1), ignore_index=-100).item())
+                    loss_diff = abs(comp_loss - eager_loss)
+                    print(
+                        f"[sft] compile parity check: max_diff={max_diff:.4f} | "
+                        f"comp_loss={comp_loss:.4f} | eager_loss={eager_loss:.4f} | loss_diff={loss_diff:.4f}",
+                        flush=True,
+                    )
+                    if (not math.isfinite(max_diff)) or (not math.isfinite(loss_diff)) or loss_diff > 0.25:
+                        raise RuntimeError(
+                            f"Compiled vs eager parity mismatch (loss_diff={loss_diff:.4f}, max_diff={max_diff:.4f}). "
+                            "Re-run with --no-compile or inspect diag_parity.py."
+                        )
             step_loss += m_loss
             step_correct += m_correct
             step_tokens += m_tokens
