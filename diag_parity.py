@@ -26,7 +26,7 @@ def main() -> None:
     cfg.grad_checkpoint = True
     apply_arch_from_checkpoint(cfg, ck, clean_state)
     print(
-        f"Arch: macro_loops={cfg.macro_loops} mode={cfg.macro_loop_mode} "
+        f"torch={torch.__version__} | macro_loops={cfg.macro_loops} mode={cfg.macro_loop_mode} "
         f"core=[{cfg.macro_loop_start},{cfg.macro_loop_end}) attn_res_blocks={cfg.attn_res_blocks}"
     )
 
@@ -44,35 +44,50 @@ def main() -> None:
     mask = tgt != -100
 
     bm = build_flex_masks(xb, cfg, eos_token_id=eos) if device.type == "cuda" else None
-    cm = torch.compile(m) if device.type == "cuda" else m
 
+    # (name, train_mode, grad_checkpoint, backend, use_flex)
     modes = [
-        ("1_eval_eager_noflex", False, False, False, True),
-        ("2_train_eager_gc_noflex", True, False, False, True),
-        ("3_eval_eager_flex", False, False, True, True),
-        ("4_eval_compile_noflex", False, True, False, True),
-        ("5_eval_compile_flex", False, True, True, True),
-        ("6_train_compile_gc_flex", True, True, True, True),
-        ("7_eval_eager_fp32", False, False, False, False),
+        ("1_eval_eager_noflex", False, False, None, False),
+        ("2_train_eager_gc_noflex", True, True, None, False),
+        ("3_train_eager_gc_flex", True, True, None, True),
+        ("4_train_compile_nogc_flex", True, False, "inductor", True),
+        ("5_train_compile_gc_noflex", True, True, "inductor", False),
+        ("6_train_compile_gc_flex", True, True, "inductor", True),
+        ("7_train_aot_eager_gc_flex", True, True, "aot_eager", True),
     ]
 
-    for name, train_mode, use_compile, use_flex, use_bf16 in modes:
+    ref_logits = None
+    for name, train_mode, use_gc, backend, use_flex in modes:
         if use_flex and bm is None:
             print(f"{name:26s} SKIP (no flex block_mask)")
             continue
+        if backend is not None and device.type != "cuda":
+            print(f"{name:26s} SKIP (no CUDA)")
+            continue
+        m.cfg.grad_checkpoint = use_gc
         m.train(train_mode)
-        fn = cm if use_compile else m
+        if backend is not None:
+            torch._dynamo.reset()
+            fn = torch.compile(m, backend=backend)
+        else:
+            fn = m
         with torch.set_grad_enabled(train_mode):
-            if use_bf16 and device.type == "cuda":
+            if device.type == "cuda":
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     logits = fn(xb, eos_token_id=eos, block_masks=(bm if use_flex else None))
             else:
                 logits = fn(xb, eos_token_id=eos, block_masks=(bm if use_flex else None))
             logits_f = logits.detach().float()
+        if ref_logits is None:
+            ref_logits = logits_f
+        diff = (logits_f - ref_logits).abs().max().item()
         loss = F.cross_entropy(logits_f.view(-1, logits_f.size(-1)), tgt.view(-1), ignore_index=-100).item()
         acc = ((logits_f.argmax(dim=-1) == tgt) & mask).sum().item() / max(1, mask.sum().item())
         max_abs = logits_f.abs().max().item()
-        print(f"{name:26s} loss={loss:.4f} | acc={acc:.4f} | max|logit|={max_abs:.4f}")
+        print(
+            f"{name:26s} loss={loss:.4f} | acc={acc:.4f} | "
+            f"max|logit|={max_abs:.4f} | diff_vs_1={diff:.4e}"
+        )
 
 
 if __name__ == "__main__":
