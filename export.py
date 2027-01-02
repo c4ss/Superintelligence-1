@@ -35,6 +35,9 @@ class ReasoningLMConfig(PretrainedConfig):
         attn_res_blocks=5,
         self_loop_max=1,
         self_loop_gate_init=0.0,
+        self_loop_gate="tanh",
+        self_loop_start=0,
+        self_loop_end=-1,
         macro_loops=0,
         macro_loop_mode="fixed",
         macro_loop_start=0,
@@ -64,6 +67,9 @@ class ReasoningLMConfig(PretrainedConfig):
         self.attn_res_blocks = attn_res_blocks
         self.self_loop_max = self_loop_max
         self.self_loop_gate_init = self_loop_gate_init
+        self.self_loop_gate = self_loop_gate
+        self.self_loop_start = self_loop_start
+        self.self_loop_end = self_loop_end
         self.macro_loops = macro_loops
         self.macro_loop_mode = macro_loop_mode
         self.macro_loop_start = macro_loop_start
@@ -101,6 +107,9 @@ class ReasoningLMForCausalLM(PreTrainedModel, GenerationMixin):
             attn_res_blocks=int(getattr(config, "attn_res_blocks", 0)),
             self_loop_max=int(getattr(config, "self_loop_max", 1)),
             self_loop_gate_init=float(getattr(config, "self_loop_gate_init", 0.0)),
+            self_loop_gate=str(getattr(config, "self_loop_gate", "tanh")),
+            self_loop_start=int(getattr(config, "self_loop_start", 0)),
+            self_loop_end=int(getattr(config, "self_loop_end", -1)),
             macro_loops=int(getattr(config, "macro_loops", 0)),
             macro_loop_mode=str(getattr(config, "macro_loop_mode", "fixed")),
             macro_loop_start=int(getattr(config, "macro_loop_start", 0)),
@@ -228,13 +237,28 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
     clean_state = _strip_compile_prefix(state)
     if not any(k.startswith("final_attn_res.") for k in clean_state):
         merged["attn_res_blocks"] = 0
-    if not any(".self_loop_gate." in k for k in clean_state):
+    sl_gate_keys = []
+    for k in clean_state:
+        parts = k.split(".")
+        if len(parts) == 4 and parts[0] == "layers" and parts[2] == "self_loop_gate" and parts[3] == "bias":
+            try:
+                sl_gate_keys.append((int(parts[1]), k))
+            except ValueError:
+                pass
+    if not sl_gate_keys:
         merged["self_loop_max"] = 1
+    else:
+        idxs = [idx for idx, _ in sl_gate_keys]
+        merged["self_loop_start"] = min(idxs)
+        merged["self_loop_end"] = max(idxs) + 1
+        if int(merged["self_loop_max"]) <= 1:
+            first_k = sl_gate_keys[0][1]
+            merged["self_loop_max"] = int(clean_state[first_k].shape[0]) + 1
     has_macro = ("macro_gate" in clean_state) or ("macro_pass_emb.weight" in clean_state)
     if not has_macro:
         merged["macro_loops"] = 0
     elif "macro_adapter.weight" in clean_state:
-        merged["macro_loop_mode"] = "recurrent"
+        merged["macro_loop_mode"] = "recurrent_routed" if "jump_bias" in clean_state else "recurrent"
         if merged["macro_loops"] <= 0 and "macro_pass_emb.weight" in clean_state:
             merged["macro_loops"] = int(clean_state["macro_pass_emb.weight"].shape[0])
     elif "jump_bias" not in clean_state:
@@ -297,6 +321,9 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
         "attn_res_blocks": int(merged["attn_res_blocks"]),
         "self_loop_max": int(merged["self_loop_max"]),
         "self_loop_gate_init": float(merged["self_loop_gate_init"]),
+        "self_loop_gate": str(merged["self_loop_gate"]),
+        "self_loop_start": int(merged["self_loop_start"]),
+        "self_loop_end": int(merged["self_loop_end"]),
         "macro_loops": int(merged["macro_loops"]),
         "macro_loop_mode": str(merged["macro_loop_mode"]),
         "macro_loop_start": int(merged["macro_loop_start"]),

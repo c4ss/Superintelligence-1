@@ -24,6 +24,9 @@ class Config:
     attn_res_blocks: int = 5
     self_loop_max: int = 1
     self_loop_gate_init: float = 0.0
+    self_loop_gate: str = "tanh"
+    self_loop_start: int = 0
+    self_loop_end: int = -1
     macro_loops: int = 0
     macro_loop_mode: str = "fixed"
     macro_loop_start: int = 0

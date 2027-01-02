@@ -57,9 +57,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Looping architecture flags
     p.add_argument("--self-loop-max", type=int, default=None, help="Max self-iterations per layer (1=baseline)")
-    p.add_argument("--self-loop-gate-init", type=float, default=None, help="Initial tanh gate bias for self-loop refinement passes (0.0=exact identity)")
+    p.add_argument("--self-loop-gate-init", type=float, default=None, help="Initial gate bias for self-loop refinement passes (0.0=identity for tanh, 0.5 for sigmoid)")
+    p.add_argument("--self-loop-gate", type=str, choices=("tanh", "sigmoid"), default=None, help="Gate nonlinearity for per-layer self-looping")
+    p.add_argument("--self-loop-start", type=int, default=None, help="Inclusive start layer for per-layer self-looping")
+    p.add_argument("--self-loop-end", type=int, default=None, help="Exclusive end layer for per-layer self-looping (-1=n_layers)")
     p.add_argument("--macro-loops", type=int, default=None, help="Number of core macro loop passes (0=baseline)")
-    p.add_argument("--macro-loop-mode", type=str, choices=("fixed", "routed", "recurrent"), default=None, help="Macro loop mode: fixed-core, sequence-consistent routed, or prelude-injected recurrent")
+    p.add_argument("--macro-loop-mode", type=str, choices=("fixed", "routed", "recurrent", "recurrent_routed"), default=None, help="Macro loop mode: fixed-core, sequence-consistent routed, prelude-injected recurrent, or prelude-injected recurrent_routed")
     p.add_argument("--macro-loop-start", type=int, default=None, help="Inclusive start layer of recurrent core")
     p.add_argument("--macro-loop-end", type=int, default=None, help="Exclusive end layer of recurrent core (-1=n_layers)")
     p.add_argument("--loop-route-temp", type=float, default=None, help="Initial softmax routing temperature (routed mode)")
@@ -102,6 +105,9 @@ def _apply_args(cfg: Config, args: argparse.Namespace) -> Config:
         "save_interval",
         "self_loop_max",
         "self_loop_gate_init",
+        "self_loop_gate",
+        "self_loop_start",
+        "self_loop_end",
         "macro_loops",
         "macro_loop_mode",
         "macro_loop_start",
@@ -153,7 +159,9 @@ def main(argv: list[str] | None = None):
         if cfg.self_loop_max > 1 or cfg.macro_loops > 0:
             loop_parts = []
             if cfg.self_loop_max > 1:
-                loop_parts.append(f"self={cfg.self_loop_max}")
+                loop_parts.append(
+                    f"self={cfg.self_loop_max}({cfg.self_loop_gate},{cfg.self_loop_start}:{cfg.self_loop_end})"
+                )
             if cfg.macro_loops > 0:
                 loop_parts.append(f"macro={cfg.macro_loops}({cfg.macro_loop_mode},{cfg.macro_loop_start}:{cfg.macro_loop_end})")
             loop_tag = ",".join(loop_parts)

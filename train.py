@@ -664,7 +664,14 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
                 diag = raw_model.loop_diagnostics()
                 parts = []
                 if "self_loop_gate_abs_mean" in diag:
-                    parts.append(f"self_gate|abs|={diag['self_loop_gate_abs_mean']:.3f}")
+                    sl_type = diag.get("self_loop_gate", "tanh")
+                    sl_range = diag.get("self_loop_range", [])
+                    parts.append(f"self={sl_type}{sl_range}")
+                    if "self_loop_runtime_mean" in diag:
+                        parts.append(f"self_gate={diag['self_loop_runtime_mean']:.3f}")
+                        parts.append(f"per_layer={diag['self_loop_runtime_per_layer']}")
+                    else:
+                        parts.append(f"self_gate|abs|={diag['self_loop_gate_abs_mean']:.3f}")
                 if diag.get("macro_loops", 0) > 0:
                     parts.append(f"mode={diag['macro_loop_mode']}{diag['core_range']}")
                     if "macro_gates" in diag:

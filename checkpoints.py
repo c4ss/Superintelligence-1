@@ -11,6 +11,9 @@ ARCH_FIELDS = (
     "attn_res_blocks",
     "self_loop_max",
     "self_loop_gate_init",
+    "self_loop_gate",
+    "self_loop_start",
+    "self_loop_end",
     "macro_loops",
     "macro_loop_mode",
     "macro_loop_start",
@@ -98,13 +101,28 @@ def apply_arch_from_checkpoint(cfg, payload, clean_state: dict[str, torch.Tensor
     if clean_state is not None:
         if not any(k.startswith("final_attn_res.") for k in clean_state):
             cfg.attn_res_blocks = 0
-        if not any(".self_loop_gate." in k for k in clean_state):
+        sl_gate_keys = []
+        for k in clean_state:
+            parts = k.split(".")
+            if len(parts) == 4 and parts[0] == "layers" and parts[2] == "self_loop_gate" and parts[3] == "bias":
+                try:
+                    sl_gate_keys.append((int(parts[1]), k))
+                except ValueError:
+                    pass
+        if not sl_gate_keys:
             cfg.self_loop_max = 1
+        else:
+            idxs = [idx for idx, _ in sl_gate_keys]
+            cfg.self_loop_start = min(idxs)
+            cfg.self_loop_end = max(idxs) + 1
+            if cfg.self_loop_max <= 1:
+                first_k = sl_gate_keys[0][1]
+                cfg.self_loop_max = int(clean_state[first_k].shape[0]) + 1
         has_macro = ("macro_gate" in clean_state) or ("macro_pass_emb.weight" in clean_state)
         if not has_macro:
             cfg.macro_loops = 0
         elif "macro_adapter.weight" in clean_state:
-            cfg.macro_loop_mode = "recurrent"
+            cfg.macro_loop_mode = "recurrent_routed" if "jump_bias" in clean_state else "recurrent"
             if cfg.macro_loops <= 0 and "macro_pass_emb.weight" in clean_state:
                 cfg.macro_loops = int(clean_state["macro_pass_emb.weight"].shape[0])
         elif "jump_bias" not in clean_state:

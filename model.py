@@ -228,7 +228,12 @@ class BlockAttnRes(nn.Module):
         self.key_norm = RMSNorm(dim)
         self.query = nn.Parameter(torch.zeros(dim))
 
-    def forward(self, blocks: list[torch.Tensor], partial: torch.Tensor | None) -> torch.Tensor:
+    def forward(
+        self,
+        blocks: list[torch.Tensor],
+        partial: torch.Tensor | None,
+        source_log_bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         sources = blocks if partial is None else blocks + [partial]
         if len(sources) == 1:
             out = sources[0]
@@ -239,17 +244,24 @@ class BlockAttnRes(nn.Module):
         V = torch.stack(sources, dim=0)
         K = self.key_norm(V)
         logits = torch.einsum("d,mbtd->mbt", self.query.float(), K.float())
+        if source_log_bias is not None:
+            logits = logits + source_log_bias.float().view(-1, 1, 1)
         alpha = logits.softmax(dim=0)
         return torch.einsum("mbt,mbtd->btd", alpha, V.float()).to(dtype=V.dtype)
 
 
 class Block(nn.Module):
-    def __init__(self, cfg: Config, *, local: bool = False, layer_idx: int = 0):
+    def __init__(self, cfg: Config, *, local: bool = False, layer_idx: int = 0, self_loop_max: int | None = None):
         super().__init__()
         self.local = local
         self.use_attn_res = int(getattr(cfg, "attn_res_blocks", 0)) > 0
-        self.self_loop_max = max(1, int(getattr(cfg, "self_loop_max", 1)))
+        raw_sl = int(getattr(cfg, "self_loop_max", 1)) if self_loop_max is None else int(self_loop_max)
+        self.self_loop_max = max(1, raw_sl)
         self.self_loop_gate_init = float(getattr(cfg, "self_loop_gate_init", 0.0))
+        self.self_loop_gate_type = str(getattr(cfg, "self_loop_gate", "tanh")).lower()
+        if self.self_loop_gate_type not in ("tanh", "sigmoid"):
+            raise ValueError(f"self_loop_gate must be 'tanh' or 'sigmoid', got {self.self_loop_gate_type!r}")
+        self._last_self_gate_mean: float | None = None
         self.attn_norm = RMSNorm(cfg.d_model)
         self.attn = Attention(cfg, local=local, layer_idx=layer_idx)
         sandwich = bool(getattr(cfg, "sandwich_norm", False))
@@ -269,7 +281,10 @@ class Block(nn.Module):
 
     def _init_self_loop(self) -> None:
         if self.self_loop_max > 1:
-            nn.init.zeros_(self.loop_emb.weight)
+            if self.self_loop_gate_type == "sigmoid":
+                nn.init.normal_(self.loop_emb.weight, mean=0.0, std=0.02)
+            else:
+                nn.init.zeros_(self.loop_emb.weight)
             nn.init.zeros_(self.self_loop_gate.weight)
             nn.init.constant_(self.self_loop_gate.bias, self.self_loop_gate_init)
 
@@ -290,10 +305,12 @@ class Block(nn.Module):
         blocks: list[torch.Tensor] | None = None,
         step_emb: torch.Tensor | None = None,
         delta_scale: torch.Tensor | None = None,
+        attn_log_bias: torch.Tensor | None = None,
+        mlp_log_bias: torch.Tensor | None = None,
         capture_v0: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor, torch.Tensor] | None]:
         if self.use_attn_res and blocks is not None:
-            attn_in = self.attn_res_a(blocks, x)
+            attn_in = self.attn_res_a(blocks, x, attn_log_bias)
             if step_emb is not None:
                 attn_in = attn_in + step_emb.to(dtype=attn_in.dtype)
             attn_out, v0, present_kv = self.attn(
@@ -314,7 +331,7 @@ class Block(nn.Module):
             if delta_scale is not None:
                 delta_a = delta_a * delta_scale.to(dtype=delta_a.dtype)
             partial = delta_a if x is None else (x + delta_a)
-            mlp_in = self.attn_res_m(blocks, partial)
+            mlp_in = self.attn_res_m(blocks, partial, mlp_log_bias)
             if step_emb is not None:
                 mlp_in = mlp_in + step_emb.to(dtype=mlp_in.dtype)
             delta_m = self.drop(self.post_mlp_norm(self.mlp(self.mlp_norm(mlp_in))))
@@ -365,6 +382,8 @@ class Block(nn.Module):
         use_cache: bool = False,
         blocks: list[torch.Tensor] | None = None,
         delta_scale: torch.Tensor | None = None,
+        attn_log_bias: torch.Tensor | None = None,
+        mlp_log_bias: torch.Tensor | None = None,
         capture_v0: bool | None = None,
         return_aux: bool = False,
     ):
@@ -383,6 +402,8 @@ class Block(nn.Module):
                 use_cache=use_cache,
                 blocks=blocks,
                 delta_scale=delta_scale,
+                attn_log_bias=attn_log_bias,
+                mlp_log_bias=mlp_log_bias,
                 capture_v0=capture_v0,
             )
             if return_aux:
@@ -406,15 +427,22 @@ class Block(nn.Module):
             blocks=blocks,
             step_emb=self.loop_emb.weight[0].view(1, 1, -1),
             delta_scale=delta_scale,
+            attn_log_bias=attn_log_bias,
+            mlp_log_bias=mlp_log_bias,
             capture_v0=capture_v0,
         )
         if use_cache:
             present_kvs.append(kv0)
 
         gate_aux = None
+        is_compiling = getattr(torch.compiler, "is_compiling", lambda: False)()
+        gate_mean_acc = 0.0
         for r in range(1, self.self_loop_max):
-            gate_in = self.attn_res_a(blocks, state) if (self.use_attn_res and blocks is not None) else state
-            g = torch.tanh(self.self_loop_gate(self.self_loop_norm(gate_in))[..., r - 1 : r])
+            gate_in = self.attn_res_a(blocks, state, mlp_log_bias) if (self.use_attn_res and blocks is not None) else state
+            raw_g = self.self_loop_gate(self.self_loop_norm(gate_in))[..., r - 1 : r]
+            g = torch.sigmoid(raw_g) if self.self_loop_gate_type == "sigmoid" else torch.tanh(raw_g)
+            if not is_compiling:
+                gate_mean_acc += float(g.detach().float().mean().item())
             scale_r = g if delta_scale is None else (delta_scale * g.to(dtype=delta_scale.dtype))
             state, v0, kvr = self._run_sublayers(
                 state,
@@ -431,6 +459,8 @@ class Block(nn.Module):
                 blocks=blocks,
                 step_emb=self.loop_emb.weight[r].view(1, 1, -1),
                 delta_scale=scale_r,
+                attn_log_bias=mlp_log_bias,
+                mlp_log_bias=mlp_log_bias,
                 capture_v0=False,
             )
             if use_cache:
@@ -439,6 +469,8 @@ class Block(nn.Module):
                 g_mean = g.float().abs().mean()
                 gate_aux = g_mean if gate_aux is None else (gate_aux + g_mean)
 
+        if not is_compiling:
+            self._last_self_gate_mean = gate_mean_acc / float(self.self_loop_max - 1)
         if gate_aux is not None:
             gate_aux = gate_aux / float(self.self_loop_max - 1)
         if return_aux:
@@ -465,21 +497,42 @@ class Model(nn.Module):
             if local_pattern and local_theta != cfg.rope_theta
             else self.rope_global
         )
+        self.self_loop_max = max(1, int(getattr(cfg, "self_loop_max", 1)))
+        self.self_loop_gate = str(getattr(cfg, "self_loop_gate", "tanh")).lower()
+        if self.self_loop_gate not in ("tanh", "sigmoid"):
+            raise ValueError(f"self_loop_gate must be 'tanh' or 'sigmoid', got {self.self_loop_gate!r}")
+        sl_start = max(0, min(int(getattr(cfg, "self_loop_start", 0)), cfg.n_layers - 1))
+        raw_sl_end = int(getattr(cfg, "self_loop_end", -1))
+        sl_end = cfg.n_layers if (raw_sl_end <= 0 or raw_sl_end > cfg.n_layers) else raw_sl_end
+        if sl_end <= sl_start:
+            sl_start, sl_end = 0, cfg.n_layers
+        self.self_loop_start = sl_start
+        self.self_loop_end = sl_end
         self.layers = nn.ModuleList([
             Block(
                 cfg,
                 local=local_pattern and (i + 1) % cfg.global_attention_every != 0,
                 layer_idx=i,
+                self_loop_max=(self.self_loop_max if (self.self_loop_start <= i < self.self_loop_end) else 1),
             )
             for i in range(cfg.n_layers)
         ])
+        self._p0_kv_offsets: list[int] = []
+        off = 0
+        for layer in self.layers:
+            self._p0_kv_offsets.append(off)
+            off += layer.self_loop_max
+        self._p0_kv_total = off
         self.attn_res_blocks = max(0, int(getattr(cfg, "attn_res_blocks", 0)))
         self.final_attn_res = BlockAttnRes(cfg.d_model) if self.attn_res_blocks > 0 else None
-        self.self_loop_max = max(1, int(getattr(cfg, "self_loop_max", 1)))
         self.macro_loops = max(0, int(getattr(cfg, "macro_loops", 0)))
         self.macro_loop_mode = str(getattr(cfg, "macro_loop_mode", "fixed")).lower()
-        if self.macro_loop_mode not in ("fixed", "routed", "recurrent"):
-            raise ValueError(f"macro_loop_mode must be 'fixed', 'routed', or 'recurrent', got {self.macro_loop_mode!r}")
+        if self.macro_loop_mode not in ("fixed", "routed", "recurrent", "recurrent_routed"):
+            raise ValueError(
+                f"macro_loop_mode must be 'fixed', 'routed', 'recurrent', or 'recurrent_routed', got {self.macro_loop_mode!r}"
+            )
+        self._is_recurrent_macro = self.macro_loop_mode in ("recurrent", "recurrent_routed")
+        self._is_routed_macro = self.macro_loop_mode in ("routed", "recurrent_routed")
         start = max(0, min(int(getattr(cfg, "macro_loop_start", 0)), cfg.n_layers - 1))
         raw_end = int(getattr(cfg, "macro_loop_end", -1))
         end = cfg.n_layers if (raw_end <= 0 or raw_end > cfg.n_layers) else raw_end
@@ -488,9 +541,15 @@ class Model(nn.Module):
         self.core_start = start
         self.core_end = end
         self.core_len = end - start
+        self._macro_kv_offsets: list[int] = []
+        m_off = 0
+        for j in range(self.core_start, self.core_end):
+            self._macro_kv_offsets.append(m_off)
+            m_off += self.layers[j].self_loop_max
+        self._macro_kv_stride = m_off
         if self.macro_loops > 0:
             self.macro_pass_emb = nn.Embedding(self.macro_loops, cfg.d_model)
-            if self.macro_loop_mode == "recurrent":
+            if self._is_recurrent_macro:
                 self.macro_state_norm = RMSNorm(cfg.d_model)
                 self.macro_prelude_norm = RMSNorm(cfg.d_model)
                 self.macro_adapter = nn.Linear(2 * cfg.d_model, cfg.d_model, bias=False)
@@ -499,13 +558,13 @@ class Model(nn.Module):
                     self.macro_state_res = BlockAttnRes(cfg.d_model)
             else:
                 self.macro_gate = nn.Parameter(torch.zeros(self.macro_loops))
-                if self.macro_loop_mode == "routed":
-                    self.jump_bias = nn.Parameter(torch.zeros(self.macro_loops, self.core_len))
-                    self.register_buffer(
-                        "route_temp",
-                        torch.tensor(float(getattr(cfg, "loop_route_temp", 1.0)), dtype=torch.float32),
-                        persistent=True,
-                    )
+            if self._is_routed_macro:
+                self.jump_bias = nn.Parameter(torch.zeros(self.macro_loops, self.core_len))
+                self.register_buffer(
+                    "route_temp",
+                    torch.tensor(float(getattr(cfg, "loop_route_temp", 1.0)), dtype=torch.float32),
+                    persistent=True,
+                )
         self.norm = RMSNorm(cfg.d_model)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
         self.last_aux_loss: torch.Tensor | None = None
@@ -516,7 +575,7 @@ class Model(nn.Module):
 
     @property
     def num_kv_slots(self) -> int:
-        return (len(self.layers) + self.macro_loops * self.core_len) * self.self_loop_max
+        return self._p0_kv_total + self.macro_loops * self._macro_kv_stride
 
     def _init_weights(self):
         for module in self.modules():
@@ -529,7 +588,7 @@ class Model(nn.Module):
         for layer in self.layers:
             layer._init_self_loop()
         if self.macro_loops > 0:
-            if self.macro_loop_mode == "recurrent":
+            if self._is_recurrent_macro:
                 nn.init.normal_(self.macro_pass_emb.weight, mean=0.0, std=0.02)
                 with torch.no_grad():
                     d = self.cfg.d_model
@@ -538,8 +597,8 @@ class Model(nn.Module):
             else:
                 nn.init.zeros_(self.macro_pass_emb.weight)
                 nn.init.zeros_(self.macro_gate)
-                if self.macro_loop_mode == "routed":
-                    nn.init.zeros_(self.jump_bias)
+            if self._is_routed_macro:
+                nn.init.zeros_(self.jump_bias)
 
     def _call_layer(
         self,
@@ -560,12 +619,14 @@ class Model(nn.Module):
         delta_scale: torch.Tensor | None,
         capture_v0: bool | None,
         need_aux: bool,
+        attn_log_bias: torch.Tensor | None = None,
+        mlp_log_bias: torch.Tensor | None = None,
     ):
         use_ckpt = self.training and not use_cache and bool(getattr(self.cfg, "grad_checkpoint", False))
         if use_ckpt:
             blk_tuple = tuple(blocks) if blocks is not None else ()
             n_blk = len(blk_tuple)
-            def _ckpt_fn(x_in, v0_in, ds_in, *blk_args):
+            def _ckpt_fn(x_in, v0_in, ds_in, alb_in, mlb_in, *blk_args):
                 blk_list = list(blk_args) if n_blk > 0 else None
                 out_c, v0_c, _, aux_c = layer(
                     x_in,
@@ -581,11 +642,15 @@ class Model(nn.Module):
                     use_cache=False,
                     blocks=blk_list,
                     delta_scale=ds_in,
+                    attn_log_bias=alb_in,
+                    mlp_log_bias=mlb_in,
                     capture_v0=capture_v0,
                     return_aux=True,
                 )
                 return out_c, v0_c, aux_c
-            out_t, v0_t, aux_t = _grad_checkpoint(_ckpt_fn, x, v0, delta_scale, *blk_tuple, use_reentrant=False)
+            out_t, v0_t, aux_t = _grad_checkpoint(
+                _ckpt_fn, x, v0, delta_scale, attn_log_bias, mlp_log_bias, *blk_tuple, use_reentrant=False
+            )
             return out_t, v0_t, None, (aux_t if need_aux else None)
         return layer(
             x,
@@ -601,29 +666,33 @@ class Model(nn.Module):
             use_cache=use_cache,
             blocks=blocks,
             delta_scale=delta_scale,
+            attn_log_bias=attn_log_bias,
+            mlp_log_bias=mlp_log_bias,
             capture_v0=capture_v0,
             return_aux=True,
         )
 
     def _kv_slot_base(self, pass_idx: int, layer_idx: int) -> int:
         if pass_idx == 0:
-            return layer_idx * self.self_loop_max
-        return (len(self.layers) + (pass_idx - 1) * self.core_len + (layer_idx - self.core_start)) * self.self_loop_max
+            return self._p0_kv_offsets[layer_idx]
+        return self._p0_kv_total + (pass_idx - 1) * self._macro_kv_stride + self._macro_kv_offsets[layer_idx - self.core_start]
 
     def _slice_past_kv(self, past_key_values, pass_idx: int, layer_idx: int):
         if past_key_values is None:
             return None
         base = self._kv_slot_base(pass_idx, layer_idx)
-        if self.self_loop_max == 1:
+        n_slots = self.layers[layer_idx].self_loop_max
+        if n_slots == 1:
             return past_key_values[base]
-        return past_key_values[base : base + self.self_loop_max]
+        return past_key_values[base : base + n_slots]
 
     def _store_kv(self, present_key_values: list, pass_idx: int, layer_idx: int, present_kv) -> None:
         base = self._kv_slot_base(pass_idx, layer_idx)
-        if self.self_loop_max == 1:
+        n_slots = self.layers[layer_idx].self_loop_max
+        if n_slots == 1:
             present_key_values[base] = present_kv
         else:
-            for r in range(self.self_loop_max):
+            for r in range(n_slots):
                 present_key_values[base + r] = present_kv[r]
 
     def _run_macro_loops(
@@ -741,51 +810,114 @@ class Model(nn.Module):
         use_cache: bool,
         aux_terms: list[torch.Tensor],
         need_aux: bool,
-    ) -> tuple[list[torch.Tensor], torch.Tensor | None, torch.Tensor | None]:
+    ) -> tuple[list[torch.Tensor], torch.Tensor | None, list[torch.Tensor] | None, torch.Tensor | None, torch.Tensor | None]:
         cur_blocks = blocks
         cur_partial = partial
+        cur_block_acts: list[torch.Tensor] | None = None
+        cur_partial_act: torch.Tensor | None = None
+        is_routed = self._is_routed_macro
+        s_in = prelude_state
         for t in range(self.macro_loops):
-            h_state = self.macro_state_res(cur_blocks, cur_partial)
+            state_log_bias = None
+            if cur_block_acts is not None:
+                state_acts = cur_block_acts if cur_partial is None else (cur_block_acts + [cur_partial_act])
+                state_log_bias = torch.stack(state_acts).clamp(min=1e-6).log()
+            h_state = self.macro_state_res(cur_blocks, cur_partial, state_log_bias)
             s_in = self.macro_adapter(
                 torch.cat((self.macro_state_norm(h_state), self.macro_prelude_norm(prelude_state)), dim=-1)
             )
             s_in = s_in + self.macro_pass_emb.weight[t].view(1, 1, -1).to(dtype=s_in.dtype)
             pass_blocks = [s_in]
             pass_partial = None
-            for k, j in enumerate(range(self.core_start, self.core_end)):
-                layer = self.layers[j]
-                rope = self.rope_local if layer.local else self.rope_global
-                layer_past = self._slice_past_kv(past_key_values, t + 1, j)
-                layer_bm = local_bm if layer.local else global_bm
-                pass_partial, v0, present_kv, aux_j = self._call_layer(
-                    layer,
-                    pass_partial,
-                    rope,
-                    pos_offset=pos_offset,
-                    pos_ids=pos_ids,
-                    global_mask=global_mask,
-                    local_mask=local_mask,
-                    key_padding_mask=key_padding_mask,
-                    block_mask=layer_bm,
-                    v0=v0,
-                    layer_past=layer_past,
-                    use_cache=use_cache,
-                    blocks=pass_blocks,
-                    delta_scale=None,
-                    capture_v0=False,
-                    need_aux=need_aux,
-                )
-                if need_aux and aux_j is not None:
-                    aux_terms.append(aux_j)
-                if use_cache:
-                    self._store_kv(present_key_values, t + 1, j, present_kv)
-                if (k + 1) % block_size == 0:
-                    pass_blocks.append(pass_partial)
-                    pass_partial = None
+            if is_routed:
+                tau = self.route_temp.clamp(min=1e-3)
+                probs = F.softmax(self.jump_bias[t].float() / tau, dim=-1)
+                cum_active = probs.cumsum(dim=-1)
+                if need_aux:
+                    aux_terms.append(cum_active.mean())
+                one = s_in.new_ones((), dtype=torch.float32)
+                pass_block_acts: list[torch.Tensor] = [one]
+                prev_partial_act: torch.Tensor | None = None
+                for k, j in enumerate(range(self.core_start, self.core_end)):
+                    layer = self.layers[j]
+                    rope = self.rope_local if layer.local else self.rope_global
+                    layer_past = self._slice_past_kv(past_key_values, t + 1, j)
+                    layer_bm = local_bm if layer.local else global_bm
+                    c_k = cum_active[k]
+                    attn_acts = pass_block_acts if pass_partial is None else (pass_block_acts + [prev_partial_act])
+                    attn_log_bias = torch.stack(attn_acts).clamp(min=1e-6).log()
+                    mlp_log_bias = torch.stack(pass_block_acts + [c_k]).clamp(min=1e-6).log()
+                    pass_partial, v0, present_kv, aux_j = self._call_layer(
+                        layer,
+                        pass_partial,
+                        rope,
+                        pos_offset=pos_offset,
+                        pos_ids=pos_ids,
+                        global_mask=global_mask,
+                        local_mask=local_mask,
+                        key_padding_mask=key_padding_mask,
+                        block_mask=layer_bm,
+                        v0=v0,
+                        layer_past=layer_past,
+                        use_cache=use_cache,
+                        blocks=pass_blocks,
+                        delta_scale=c_k,
+                        attn_log_bias=attn_log_bias,
+                        mlp_log_bias=mlp_log_bias,
+                        capture_v0=False,
+                        need_aux=need_aux,
+                    )
+                    if need_aux and aux_j is not None:
+                        aux_terms.append(aux_j)
+                    if use_cache:
+                        self._store_kv(present_key_values, t + 1, j, present_kv)
+                    prev_partial_act = c_k
+                    if (k + 1) % block_size == 0:
+                        pass_blocks.append(pass_partial)
+                        pass_block_acts.append(c_k)
+                        pass_partial = None
+                        prev_partial_act = None
+                cur_block_acts = pass_block_acts
+                cur_partial_act = prev_partial_act
+            else:
+                for k, j in enumerate(range(self.core_start, self.core_end)):
+                    layer = self.layers[j]
+                    rope = self.rope_local if layer.local else self.rope_global
+                    layer_past = self._slice_past_kv(past_key_values, t + 1, j)
+                    layer_bm = local_bm if layer.local else global_bm
+                    pass_partial, v0, present_kv, aux_j = self._call_layer(
+                        layer,
+                        pass_partial,
+                        rope,
+                        pos_offset=pos_offset,
+                        pos_ids=pos_ids,
+                        global_mask=global_mask,
+                        local_mask=local_mask,
+                        key_padding_mask=key_padding_mask,
+                        block_mask=layer_bm,
+                        v0=v0,
+                        layer_past=layer_past,
+                        use_cache=use_cache,
+                        blocks=pass_blocks,
+                        delta_scale=None,
+                        capture_v0=False,
+                        need_aux=need_aux,
+                    )
+                    if need_aux and aux_j is not None:
+                        aux_terms.append(aux_j)
+                    if use_cache:
+                        self._store_kv(present_key_values, t + 1, j, present_kv)
+                    if (k + 1) % block_size == 0:
+                        pass_blocks.append(pass_partial)
+                        pass_partial = None
             cur_blocks = pass_blocks
             cur_partial = pass_partial
         prelude_prefix = prelude_blocks if prelude_partial is None else (prelude_blocks + [prelude_partial])
-        return prelude_prefix + cur_blocks, cur_partial, v0
+        out_block_acts: list[torch.Tensor] | None = None
+        if is_routed:
+            one = s_in.new_ones((), dtype=torch.float32)
+            out_block_acts = [one] * len(prelude_prefix) + cur_block_acts
+        return prelude_prefix + cur_blocks, cur_partial, out_block_acts, cur_partial_act, v0
 
     def _run_recurrent_macro_loops_plain(
         self,
@@ -807,17 +939,26 @@ class Model(nn.Module):
         need_aux: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         h_state = h_cur
+        is_routed = self._is_routed_macro
         for t in range(self.macro_loops):
             s_in = self.macro_adapter(
                 torch.cat((self.macro_state_norm(h_state), self.macro_prelude_norm(prelude_state)), dim=-1)
             )
             s_in = s_in + self.macro_pass_emb.weight[t].view(1, 1, -1).to(dtype=s_in.dtype)
             h_state = s_in
-            for j in range(self.core_start, self.core_end):
+            cum_active = None
+            if is_routed:
+                tau = self.route_temp.clamp(min=1e-3)
+                probs = F.softmax(self.jump_bias[t].float() / tau, dim=-1)
+                cum_active = probs.cumsum(dim=-1)
+                if need_aux:
+                    aux_terms.append(cum_active.mean())
+            for k, j in enumerate(range(self.core_start, self.core_end)):
                 layer = self.layers[j]
                 rope = self.rope_local if layer.local else self.rope_global
                 layer_past = self._slice_past_kv(past_key_values, t + 1, j)
                 layer_bm = local_bm if layer.local else global_bm
+                delta_scale = cum_active[k] if cum_active is not None else None
                 h_state, v0, present_kv, aux_j = self._call_layer(
                     layer,
                     h_state,
@@ -832,7 +973,7 @@ class Model(nn.Module):
                     layer_past=layer_past,
                     use_cache=use_cache,
                     blocks=None,
-                    delta_scale=None,
+                    delta_scale=delta_scale,
                     capture_v0=False,
                     need_aux=need_aux,
                 )
@@ -851,12 +992,20 @@ class Model(nn.Module):
             "core_range": [self.core_start, self.core_end],
         }
         if self.self_loop_max > 1:
-            gates = [float(torch.tanh(layer.self_loop_gate.bias.float()).abs().mean().item()) for layer in self.layers]
-            signed = [float(torch.tanh(layer.self_loop_gate.bias.float()).mean().item()) for layer in self.layers]
+            active = [(i, layer) for i, layer in enumerate(self.layers) if layer.self_loop_max > 1]
+            gate_fn = torch.sigmoid if self.self_loop_gate == "sigmoid" else torch.tanh
+            gates = [float(gate_fn(layer.self_loop_gate.bias.float()).abs().mean().item()) for _, layer in active]
+            signed = [float(gate_fn(layer.self_loop_gate.bias.float()).mean().item()) for _, layer in active]
+            info["self_loop_gate"] = self.self_loop_gate
+            info["self_loop_range"] = [self.self_loop_start, self.self_loop_end]
             info["self_loop_gate_abs_mean"] = round(sum(gates) / len(gates), 4)
             info["self_loop_gate_per_layer"] = [round(g, 4) for g in signed]
+            rt = [layer._last_self_gate_mean for _, layer in active]
+            if rt and all(v is not None for v in rt):
+                info["self_loop_runtime_mean"] = round(sum(rt) / len(rt), 4)
+                info["self_loop_runtime_per_layer"] = [round(float(v), 3) for v in rt]
         if self.macro_loops > 0:
-            if self.macro_loop_mode == "recurrent":
+            if self._is_recurrent_macro:
                 d = self.cfg.d_model
                 w = self.macro_adapter.weight.float()
                 info["adapter_state_norm"] = round(float(w[:, :d].norm().item()), 4)
@@ -867,21 +1016,21 @@ class Model(nn.Module):
                 ]
             else:
                 info["macro_gates"] = [round(float(torch.tanh(g.float()).item()), 4) for g in self.macro_gate]
-                if self.macro_loop_mode == "routed":
-                    tau = float(self.route_temp.clamp(min=1e-3).item())
-                    info["route_temp"] = round(tau, 4)
-                    passes = []
-                    for t in range(self.macro_loops):
-                        p = F.softmax(self.jump_bias[t].float() / tau, dim=-1)
-                        c = p.cumsum(dim=-1)
-                        top_k = int(p.argmax().item())
-                        passes.append({
-                            "top_layer": self.core_start + top_k,
-                            "top_prob": round(float(p[top_k].item()), 4),
-                            "expected_active_frac": round(float(c.mean().item()), 4),
-                            "jump_probs": [round(float(v), 4) for v in p.tolist()],
-                        })
-                    info["macro_passes"] = passes
+            if self._is_routed_macro:
+                tau = float(self.route_temp.clamp(min=1e-3).item())
+                info["route_temp"] = round(tau, 4)
+                passes = []
+                for t in range(self.macro_loops):
+                    p = F.softmax(self.jump_bias[t].float() / tau, dim=-1)
+                    c = p.cumsum(dim=-1)
+                    top_k = int(p.argmax().item())
+                    passes.append({
+                        "top_layer": self.core_start + top_k,
+                        "top_prob": round(float(p[top_k].item()), 4),
+                        "expected_active_frac": round(float(c.mean().item()), 4),
+                        "jump_probs": [round(float(v), 4) for v in p.tolist()],
+                    })
+                info["macro_passes"] = passes
         return info
 
     def forward(
@@ -957,17 +1106,26 @@ class Model(nn.Module):
             block_size = max(1, math.ceil(self.cfg.n_layers / self.attn_res_blocks))
             blocks = [x]
             partial = None
+            block_acts: list[torch.Tensor] | None = None
+            partial_act: torch.Tensor | None = None
             prelude_blocks = None
             prelude_partial = None
             prelude_state = None
+            one_act = x.new_ones((), dtype=torch.float32) if self._is_routed_macro else None
             for i, layer in enumerate(self.layers):
-                if self.macro_loops > 0 and self.macro_loop_mode == "recurrent" and i == self.core_start:
+                if self.macro_loops > 0 and self._is_recurrent_macro and i == self.core_start:
                     prelude_blocks = list(blocks)
                     prelude_partial = partial
                     prelude_state = self.macro_prelude_res(prelude_blocks, prelude_partial)
                 rope = self.rope_local if layer.local else self.rope_global
                 layer_past = self._slice_past_kv(past_key_values, 0, i)
                 layer_bm = local_bm if layer.local else global_bm
+                attn_log_bias = None
+                mlp_log_bias = None
+                if block_acts is not None:
+                    attn_acts = block_acts if partial is None else (block_acts + [partial_act])
+                    attn_log_bias = torch.stack(attn_acts).clamp(min=1e-6).log()
+                    mlp_log_bias = torch.stack(block_acts + [one_act]).clamp(min=1e-6).log()
                 partial, v0, present_kv, aux_i = self._call_layer(
                     layer,
                     partial,
@@ -983,6 +1141,8 @@ class Model(nn.Module):
                     use_cache=use_cache,
                     blocks=blocks,
                     delta_scale=None,
+                    attn_log_bias=attn_log_bias,
+                    mlp_log_bias=mlp_log_bias,
                     capture_v0=(i == 0),
                     need_aux=need_aux,
                 )
@@ -990,12 +1150,17 @@ class Model(nn.Module):
                     aux_terms.append(aux_i)
                 if use_cache:
                     self._store_kv(present_key_values, 0, i, present_kv)
+                if block_acts is not None:
+                    partial_act = one_act
                 if (i + 1) % block_size == 0 and (i + 1) < self.cfg.n_layers:
                     blocks.append(partial)
                     partial = None
+                    if block_acts is not None:
+                        block_acts.append(one_act)
+                        partial_act = None
                 if self.macro_loops > 0 and (i + 1) == self.core_end:
-                    if self.macro_loop_mode == "recurrent":
-                        blocks, partial, v0 = self._run_recurrent_macro_loops_attnres(
+                    if self._is_recurrent_macro:
+                        blocks, partial, block_acts, partial_act, v0 = self._run_recurrent_macro_loops_attnres(
                             blocks,
                             partial,
                             prelude_blocks,
@@ -1040,12 +1205,16 @@ class Model(nn.Module):
                             blocks = list(blocks[:-1]) + [blocks[-1] + core_delta]
                         else:
                             partial = partial + core_delta
-            h_cur = self.final_attn_res(blocks, partial)
+            final_log_bias = None
+            if block_acts is not None:
+                final_acts = block_acts if partial is None else (block_acts + [partial_act])
+                final_log_bias = torch.stack(final_acts).clamp(min=1e-6).log()
+            h_cur = self.final_attn_res(blocks, partial, final_log_bias)
         else:
             h_cur = x
             prelude_state = None
             for i, layer in enumerate(self.layers):
-                if self.macro_loops > 0 and self.macro_loop_mode == "recurrent" and i == self.core_start:
+                if self.macro_loops > 0 and self._is_recurrent_macro and i == self.core_start:
                     prelude_state = h_cur
                 rope = self.rope_local if layer.local else self.rope_global
                 layer_past = self._slice_past_kv(past_key_values, 0, i)
@@ -1073,7 +1242,7 @@ class Model(nn.Module):
                 if use_cache:
                     self._store_kv(present_key_values, 0, i, present_kv)
                 if self.macro_loops > 0 and (i + 1) == self.core_end:
-                    if self.macro_loop_mode == "recurrent":
+                    if self._is_recurrent_macro:
                         h_cur, v0 = self._run_recurrent_macro_loops_plain(
                             h_cur,
                             prelude_state,
